@@ -38,6 +38,7 @@ export {
   UserCosmeticLoadoutSchema,
   PartialUserCosmeticLoadoutSchema,
   CompositingBoundsSchema,
+  SpriteSheetCropSchema,
   AssetLayerSchema,
   CompositeManifestSchema,
 } from './schemas/avatar.js';

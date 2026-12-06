@@ -396,6 +396,115 @@ describe('TASK-AVATAR-WORKER-COMPOSITOR: Headless Pre-Rendering Worker', () => {
     expect(asset?.dataUri).toContain('data:image/svg+xml;base64,');
   });
 
+  it('falls back to the client-supplied CDN URL when the object is missing from the bucket', async () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer;
+    const originalFetch = globalThis.fetch;
+    const fetchCalls: string[] = [];
+    globalThis.fetch = (async (input: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      fetchCalls.push(url);
+      return new Response(pngBytes.slice(0), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const itemUuid = 'f7c21d3e-9a4b-4c5d-8e6f-1a2b3c4d5e6f';
+      const cdnUrl = 'https://cdn.sunshade.icu/assets/kenney/modular-characters/hair/hair-blonde-0.png';
+      // Bucket is empty: the layer must still resolve via the client-supplied CDN URL
+      const asset = await fetchLayerAsset(itemUuid, mockEnv, { [itemUuid]: cdnUrl });
+      expect(asset).not.toBeNull();
+      expect(asset?.format).toBe('png');
+      expect(fetchCalls).toContain(cdnUrl);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('renders sprite-sheet crops in custom manifests instead of the full sheet', () => {
+    const manifest: CompositeManifest = {
+      layers: [
+        {
+          itemId: 'packed_layer',
+          layerType: 'avatar_hair',
+          bounds: { x: 0, y: 0, width: 512, height: 512 },
+          zIndex: 1,
+          opacity: 1,
+          crop: { x: 128, y: 0, width: 128, height: 128, sheetWidth: 2048, sheetHeight: 384 },
+        },
+      ],
+      outputWidth: 512,
+      outputHeight: 512,
+      format: 'webp',
+      quality: 90,
+    };
+
+    const svg = buildCustomManifestSvg(manifest, { packed_layer: 'data:image/png;base64,PACKED' });
+    expect(svg).toContain('viewBox="128 0 128 128"');
+    expect(svg).toContain('width="2048" height="384"');
+  });
+
+  it('composites studio saves carrying both avatarConfig and composite manifest', async () => {
+    const request = new Request('https://avatar.sunshade.icu/api/prerender', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${MOCK_JWT}`,
+      },
+      body: JSON.stringify({
+        userId: TEST_USER_ID,
+        version: 1731500000000,
+        avatarConfig: {
+          silhouetteId: 'avatar_classic',
+          hairId: 'hair_messy',
+          tintColor: '#a855f7',
+        },
+        frameId: 'frame_neon',
+        critters: [],
+        landscapeConfig: {
+          landscapeId: 'landscape_meadow',
+          anchorCoordinates: { x: 0.5, y: 0.75 },
+          theme: 'day',
+        },
+        manifest: {
+          layers: [
+            {
+              itemId: 'avatar_classic',
+              layerType: 'avatar_base',
+              bounds: { x: 0, y: 0, width: 1024, height: 1024 },
+              zIndex: 10,
+              opacity: 1,
+              tintColor: '#a855f7',
+            },
+            {
+              itemId: 'hair_messy',
+              layerType: 'avatar_hair',
+              bounds: { x: 0, y: 0, width: 1024, height: 1024 },
+              zIndex: 60,
+              opacity: 1,
+              crop: { x: 128, y: 0, width: 128, height: 128, sheetWidth: 2048, sheetHeight: 384 },
+            },
+          ],
+          outputWidth: 1024,
+          outputHeight: 1024,
+          format: 'webp',
+          quality: 90,
+        },
+      }),
+    });
+
+    const response = await handlePrerenderRequest(request, mockEnv);
+    expect(response.status).toBe(200);
+    const json = (await response.json()) as any;
+    expect(json.success).toBe(true);
+    // Specialized target layouts are preserved for studio saves
+    expect(json.targets.chip.width).toBe(128);
+    expect(json.targets.profile.width).toBe(512);
+    expect(json.targets.landscape.width).toBe(1920);
+    expect(json.targets.landscape.height).toBe(1080);
+  });
+
   it('blocks SSRF outbound URLs and non-whitelisted remote hosts (SEC_0002)', async () => {
     // AWS/Cloud metadata
     const metadataAsset = await fetchLayerAsset('http://169.254.169.254/latest/meta-data/', mockEnv);
