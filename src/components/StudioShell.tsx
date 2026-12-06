@@ -35,6 +35,7 @@ import {
   waitForStageReadiness,
 } from '../utils/exportBadge';
 import {
+  buildAvatarCompositeManifest,
   buildKenneyManifestCatalog,
   resolveManifestAssetUrl,
 } from '../utils/assetManifest';
@@ -325,6 +326,19 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
             }
           }
 
+          // Shared single-source-of-truth layer assembly: the manifest carries the
+          // canvas z-order, sprite-sheet crops, and tint metadata so edge prerendering
+          // composites exactly what the stage displays.
+          const manifest = buildAvatarCompositeManifest({
+            frameId: state.frameId,
+            backgroundId: state.backgroundId,
+            landscapeId: state.landscapeConfig.landscapeId,
+            anchorCoordinates: state.landscapeConfig.anchorCoordinates,
+            avatarConfig: state.avatarConfig,
+            critters: state.critters,
+            catalogIndex: state.catalogIndex,
+          });
+
           const res = await fetch('/api/prerender', {
             method: 'POST',
             headers: {
@@ -340,6 +354,7 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
               critters: state.critters,
               landscapeConfig: state.landscapeConfig,
               assetUrls,
+              manifest,
             }),
           });
           if (res.ok) {

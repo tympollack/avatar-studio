@@ -325,6 +325,21 @@ export interface CompositingBounds {
   height: number;
 }
 
+/**
+ * Sprite-sheet crop window for packed atlas assets.
+ * `x/y/width/height` describe the sprite frame within the sheet;
+ * `sheetWidth/sheetHeight` are the full sheet pixel dimensions required
+ * to scale the crop correctly during compositing.
+ */
+export interface SpriteSheetCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  sheetWidth: number;
+  sheetHeight: number;
+}
+
 /** Z-order rendering specification for a single asset layer. */
 export interface AssetLayer {
   /** Reference to a CosmeticItem.id. */
@@ -341,6 +356,13 @@ export interface AssetLayer {
 
   /** Opacity (0–1) applied during compositing. */
   opacity: number;
+
+  /** Optional sprite-sheet crop for packed atlas assets. When set, only the
+   * crop window of the source image is rendered into `bounds`. */
+  crop?: SpriteSheetCrop;
+
+  /** Optional tint hex color applied to this layer (e.g. silhouette tint). */
+  tintColor?: string;
 }
 
 /** Full compositing manifest consumed by the pre-render edge worker. */

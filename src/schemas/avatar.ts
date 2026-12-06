@@ -164,12 +164,26 @@ export const CompositingBoundsSchema = z.object({
   height: z.number().finite().positive(),
 });
 
+export const SpriteSheetCropSchema = z.object({
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().positive(),
+  height: z.number().finite().positive(),
+  sheetWidth: z.number().finite().positive(),
+  sheetHeight: z.number().finite().positive(),
+});
+
 export const AssetLayerSchema = z.object({
   itemId: z.string().min(1),
   layerType: CosmeticLayerTypeSchema,
   bounds: CompositingBoundsSchema,
   zIndex: z.number().int(),
   opacity: z.number().min(0).max(1),
+  crop: SpriteSheetCropSchema.optional(),
+  tintColor: z
+    .string()
+    .regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/)
+    .optional(),
 });
 
 export const CompositeManifestSchema = z.object({

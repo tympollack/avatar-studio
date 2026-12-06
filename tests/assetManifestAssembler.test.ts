@@ -14,6 +14,7 @@ import {
   parseModularCharacterKey,
   resolveManifestAssetUrl,
   resolveSpriteCrop,
+  resolveSpriteSheetCrop,
 } from '../src/utils/assetManifest';
 import { CompositeManifestSchema } from '../src/schemas/avatar';
 import type { CosmeticItem } from '../src/types/avatar';
@@ -115,6 +116,26 @@ describe('TASK-PKG-APP-AVATAR: Multi-Layer Canvas Assembler via @digitalcanopy/a
         height: 128,
       });
     });
+
+    it('resolves full sprite-sheet crops with sheet dimensions for packed atlas items', () => {
+      const items = buildKenneyManifestCatalog();
+      const individualItem = items.find((i) => i.id === 'char-face-face-2')!;
+      // Individually-hosted files are not atlas-cropped
+      expect(resolveSpriteSheetCrop(individualItem)).toBeUndefined();
+
+      const atlasBackedItem: CosmeticItem = {
+        ...individualItem,
+        assetUrl: modularCharactersAtlas.meta.image,
+      };
+      expect(resolveSpriteSheetCrop(atlasBackedItem)).toEqual({
+        x: 256,
+        y: 0,
+        width: 128,
+        height: 128,
+        sheetWidth: modularCharactersAtlas.meta.size.w,
+        sheetHeight: modularCharactersAtlas.meta.size.h,
+      });
+    });
   });
 
   describe('assembleAvatarLayers & buildAvatarCompositeManifest', () => {
@@ -197,6 +218,42 @@ describe('TASK-PKG-APP-AVATAR: Multi-Layer Canvas Assembler via @digitalcanopy/a
       ]);
       expect(AVATAR_LAYER_SLOTS.length).toBeGreaterThanOrEqual(11);
     });
+
+    it('embeds sprite-sheet crop and tint metadata in composite manifest layers', () => {
+      const items = buildKenneyManifestCatalog();
+      const hairItem = items.find((i) => i.id === 'char-hair-hair-blonde-0')!;
+      const atlasBackedHair: CosmeticItem = {
+        ...hairItem,
+        assetUrl: modularCharactersAtlas.meta.image,
+      };
+      const catalogIndex = { [atlasBackedHair.id]: atlasBackedHair };
+
+      const manifest = buildAvatarCompositeManifest({
+        avatarConfig: {
+          silhouetteId: 'char-skin-skin-light-0',
+          hairId: atlasBackedHair.id,
+          tintColor: '#ffaa00',
+        },
+        catalogIndex,
+      });
+
+      expect(CompositeManifestSchema.safeParse(manifest).success).toBe(true);
+
+      const hairLayer = manifest.layers.find((l) => l.itemId === atlasBackedHair.id)!;
+      expect(hairLayer.crop).toEqual({
+        x: expect.any(Number),
+        y: expect.any(Number),
+        width: expect.any(Number),
+        height: expect.any(Number),
+        sheetWidth: modularCharactersAtlas.meta.size.w,
+        sheetHeight: modularCharactersAtlas.meta.size.h,
+      });
+
+      const silhouetteLayer = manifest.layers.find((l) => l.itemId === 'char-skin-skin-light-0')!;
+      expect(silhouetteLayer.tintColor).toBe('#ffaa00');
+      // Individually-hosted CDN files are not atlas-cropped
+      expect(silhouetteLayer.crop).toBeUndefined();
+    });
   });
 
   describe('Edge Prerenderer integration with @digitalcanopy/assets', () => {
@@ -235,6 +292,32 @@ describe('TASK-PKG-APP-AVATAR: Multi-Layer Canvas Assembler via @digitalcanopy/a
         expect(faceIdx).toBeGreaterThan(shirtIdx);
         expect(hairIdx).toBeGreaterThan(faceIdx);
       }
+    });
+
+    it('renders packed sprite-sheet layers as cropped viewports instead of the full sheet', () => {
+      const resolvedImages = {
+        hair: 'data:image/png;base64,HAIR',
+      };
+      const config = { silhouetteId: '', hairId: 'hair' };
+      const layerCrops = {
+        hair: { x: 128, y: 0, width: 128, height: 128, sheetWidth: 2048, sheetHeight: 384 },
+      };
+
+      const chipSvg = buildChipSvg(config, resolvedImages, '', '', layerCrops);
+      const profileSvg = buildProfileSvg(config, '', '', [], resolvedImages, layerCrops);
+
+      for (const svg of [chipSvg, profileSvg]) {
+        // Crop window of the sheet is exposed through a nested viewport
+        expect(svg).toContain('viewBox="128 0 128 128"');
+        // Full sheet is drawn inside the viewport at sheet scale
+        expect(svg).toContain('width="2048" height="384"');
+        // The uncropped full-bleed <image> form is not used for the packed layer
+        expect(svg).not.toContain('<image href="data:image/png;base64,HAIR" x="16" y="16"');
+      }
+
+      // Without crop metadata the layer renders full-bleed exactly as before
+      const uncropped = buildChipSvg(config, resolvedImages);
+      expect(uncropped).not.toContain('viewBox="128 0 128 128"');
     });
 
     it('resolves @digitalcanopy/assets manifest keys from R2 bucket in fetchLayerAsset', async () => {

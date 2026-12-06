@@ -38,6 +38,7 @@ import type {
   CosmeticItem,
   CosmeticLayerType,
   CritterConfig,
+  SpriteSheetCrop,
 } from '../types/avatar';
 import { VIRTUAL_CANVAS_SIZE, clampNormalized } from './coordinateMath';
 
@@ -115,6 +116,7 @@ function buildAtlasMetadata(
     manifestKey,
     atlasUrl: manifest.meta.image,
     atlasFrame,
+    atlasSize: manifest.meta.size,
     source: '@digitalcanopy/assets',
     license: 'CC0-Kenney',
     ...extra,
@@ -272,6 +274,40 @@ export function resolveSpriteCrop(
   };
 }
 
+/**
+ * Resolves the full packed-sheet pixel dimensions for an item when determinable —
+ * either from `metadata.atlasSize` (seeded by `buildAtlasMetadata`) or by matching
+ * the item's manifest key against the bundled `@digitalcanopy/assets` atlases.
+ */
+export function resolveSpriteSheetSize(
+  item?: CosmeticItem,
+): { w: number; h: number } | undefined {
+  if (!item) return undefined;
+
+  const metaSize = item.metadata?.atlasSize as { w?: number; h?: number } | undefined;
+  if (metaSize?.w && metaSize?.h && metaSize.w > 0 && metaSize.h > 0) {
+    return { w: metaSize.w, h: metaSize.h };
+  }
+
+  const manifestKey = (item.metadata?.manifestKey as string | undefined) || item.id;
+  if (MODULAR_KEY_SET.has(manifestKey)) return modularCharactersAtlas.meta.size;
+  if (ISOMETRIC_TILE_SET.has(manifestKey)) return isometricTilesAtlas.meta.size;
+  if (UI_SPRITE_SET.has(manifestKey)) return uiSpritesAtlas.meta.size;
+  return undefined;
+}
+
+/**
+ * Resolves a complete `SpriteSheetCrop` (frame window + sheet dimensions) for an item,
+ * or `undefined` when the item is not atlas-cropped or the sheet size is unknown.
+ */
+export function resolveSpriteSheetCrop(item?: CosmeticItem): SpriteSheetCrop | undefined {
+  const crop = resolveSpriteCrop(item);
+  if (!crop) return undefined;
+  const sheetSize = resolveSpriteSheetSize(item);
+  if (!sheetSize) return undefined;
+  return { ...crop, sheetWidth: sheetSize.w, sheetHeight: sheetSize.h };
+}
+
 // ──────────────────────────────────────────────
 // Multi-Layer Canvas Assembler
 // ──────────────────────────────────────────────
@@ -394,6 +430,8 @@ export function buildAvatarCompositeManifest({
 }: BuildCompositeManifestOptions): CompositeManifest {
   const layers: AssetLayer[] = [];
   const fullBounds = { x: 0, y: 0, width: outputWidth, height: outputHeight };
+  const cropFor = (itemId: string): SpriteSheetCrop | undefined =>
+    resolveSpriteSheetCrop(catalogIndex[itemId]);
 
   if (backgroundId) {
     layers.push({
@@ -402,6 +440,7 @@ export function buildAvatarCompositeManifest({
       bounds: fullBounds,
       zIndex: 0,
       opacity: 1,
+      crop: cropFor(backgroundId),
     });
   }
 
@@ -412,6 +451,7 @@ export function buildAvatarCompositeManifest({
       bounds: fullBounds,
       zIndex: 5,
       opacity: 1,
+      crop: cropFor(landscapeId),
     });
   }
 
@@ -432,6 +472,8 @@ export function buildAvatarCompositeManifest({
       },
       zIndex: layer.zIndex,
       opacity: 1,
+      crop: cropFor(layer.itemId),
+      tintColor: layer.tintColor,
     });
   }
 
@@ -448,6 +490,7 @@ export function buildAvatarCompositeManifest({
       },
       zIndex: 100 + idx,
       opacity: 1,
+      crop: cropFor(critter.critterId),
     });
   });
 
@@ -458,6 +501,7 @@ export function buildAvatarCompositeManifest({
       bounds: fullBounds,
       zIndex: 200,
       opacity: 0.9,
+      crop: cropFor(frameId),
     });
   }
 

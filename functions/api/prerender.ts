@@ -31,9 +31,10 @@ import type {
   AvatarConfig,
   CritterConfig,
   LandscapeConfig,
+  SpriteSheetCrop,
 } from '../../src/types/avatar';
 import { isOriginAllowed } from '../../scripts/assets-edge-worker';
-import { resolveManifestAssetUrl } from '../../src/utils/assetManifest';
+import { AVATAR_LAYER_SLOTS, resolveManifestAssetUrl } from '../../src/utils/assetManifest';
 
 // ──────────────────────────────────────────────
 // Interfaces & Bindings
@@ -447,11 +448,17 @@ export async function fetchLayerAsset(
   let manifestFallbackUrl: string | undefined;
 
   if (assetUrls?.[assetIdOrUrl]) {
+    const clientUrl = assetUrls[assetIdOrUrl];
     try {
-      const parsed = new URL(assetUrls[assetIdOrUrl]);
+      const parsed = new URL(clientUrl);
       mappedPath = parsed.pathname.replace(/^\/+/, '');
     } catch {
-      mappedPath = assetUrls[assetIdOrUrl].replace(/^\/+/, '');
+      mappedPath = clientUrl.replace(/^\/+/, '');
+    }
+    // Client-supplied CDN URLs double as the remote fallback when the object
+    // is missing from the bound bucket (Devin Review: studio saves skip CDN fallback)
+    if (clientUrl.startsWith('http://') || clientUrl.startsWith('https://')) {
+      manifestFallbackUrl = clientUrl;
     }
   } else if (!assetIdOrUrl.startsWith('http://') && !assetIdOrUrl.startsWith('https://')) {
     manifestFallbackUrl = resolveManifestAssetUrl(assetIdOrUrl);
@@ -644,30 +651,43 @@ function buildTintFilterDef(filterId: string, tintColor?: string): string {
   `.trim();
 }
 
-const PRERENDER_OVERLAY_SLOTS: readonly (keyof Pick<
-  AvatarConfig,
-  | 'pantsId'
-  | 'shoesId'
-  | 'clothingId'
-  | 'faceId'
-  | 'eyesId'
-  | 'mouthId'
-  | 'hairId'
-  | 'hatId'
-  | 'accessoryId'
-  | 'handRigId'
->)[] = [
-  'pantsId',
-  'shoesId',
-  'clothingId',
-  'faceId',
-  'eyesId',
-  'mouthId',
-  'hairId',
-  'hatId',
-  'accessoryId',
-  'handRigId',
-];
+/**
+ * Overlay slots in deterministic back-to-front z-order, derived from the shared
+ * `AVATAR_LAYER_SLOTS` canvas assembler contract so edge prerendering can never
+ * drift from the layer rules used by the React-Konva stage.
+ */
+const PRERENDER_OVERLAY_SLOTS: readonly (keyof AvatarConfig)[] = AVATAR_LAYER_SLOTS.filter(
+  (spec) => spec.slot !== 'silhouetteId'
+).map((spec) => spec.slot);
+
+/** Per-item sprite-sheet crop metadata keyed by cosmetic item id. */
+export type LayerCropLookup = Record<string, SpriteSheetCrop>;
+
+/**
+ * Emits an `<image>` tag for a layer, or — when the item is a packed sprite-sheet
+ * frame — a nested `<svg>` viewport that scales the crop window into the target
+ * bounds (mirrors Konva `crop` semantics used on the canvas stage).
+ */
+export function buildLayerImageTag(
+  dataUri: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  crop?: SpriteSheetCrop,
+  extraAttrs = ''
+): string {
+  const attrs = extraAttrs ? ` ${extraAttrs.trim()}` : '';
+  if (!crop || crop.width <= 0 || crop.height <= 0 || crop.sheetWidth <= 0 || crop.sheetHeight <= 0) {
+    return `<image href="${dataUri}" x="${x}" y="${y}" width="${width}" height="${height}"${attrs} />`;
+  }
+  return (
+    `<svg x="${x}" y="${y}" width="${width}" height="${height}" ` +
+    `viewBox="${crop.x} ${crop.y} ${crop.width} ${crop.height}" preserveAspectRatio="none">` +
+    `<image href="${dataUri}" x="0" y="0" width="${crop.sheetWidth}" height="${crop.sheetHeight}"${attrs} />` +
+    `</svg>`
+  );
+}
 
 function renderAvatarOverlayImages(
   avatarConfig: AvatarConfig,
@@ -676,14 +696,15 @@ function renderAvatarOverlayImages(
   y: number,
   width: number,
   height: number,
-  includeHandRig = false
+  includeHandRig = false,
+  layerCrops: LayerCropLookup = {}
 ): string {
   return PRERENDER_OVERLAY_SLOTS
     .filter((slot) => includeHandRig || slot !== 'handRigId')
     .map((slot) => {
       const id = avatarConfig[slot];
       const data = id ? resolvedImages[id] : null;
-      return data ? `<image href="${data}" x="${x}" y="${y}" width="${width}" height="${height}" />` : '';
+      return data && id ? buildLayerImageTag(data, x, y, width, height, layerCrops[id]) : '';
     })
     .filter(Boolean)
     .join('\n    ');
@@ -696,7 +717,8 @@ export function buildChipSvg(
   avatarConfig: AvatarConfig,
   resolvedImages: Record<string, string>,
   _frameId?: string,
-  _backgroundId?: string
+  _backgroundId?: string,
+  layerCrops: LayerCropLookup = {}
 ): string {
   const tint = avatarConfig.tintColor || '#38bdf8';
   const silhouetteData = resolvedImages[avatarConfig.silhouetteId];
@@ -721,14 +743,20 @@ export function buildChipSvg(
     <!-- Avatar Layer Stack -->
     ${
       silhouetteData
-        ? `<image href="${silhouetteData}" x="16" y="16" width="96" height="96" ${
+        ? buildLayerImageTag(
+            silhouetteData,
+            16,
+            16,
+            96,
+            96,
+            layerCrops[avatarConfig.silhouetteId],
             avatarConfig.tintColor ? 'filter="url(#chip-tint)"' : ''
-          }/>`
+          )
         : `<!-- Neutral Silhouette Fallback -->
            <circle cx="64" cy="50" r="22" fill="${escapeXml(tint)}"/>
            <ellipse cx="64" cy="94" rx="34" ry="24" fill="${escapeXml(tint)}"/>`
     }
-    ${renderAvatarOverlayImages(avatarConfig, resolvedImages, 16, 16, 96, 96)}
+    ${renderAvatarOverlayImages(avatarConfig, resolvedImages, 16, 16, 96, 96, false, layerCrops)}
   </g>
 
   <!-- Circular Badge Border -->
@@ -744,7 +772,8 @@ export function buildProfileSvg(
   frameId: string,
   backgroundId: string,
   critters: CritterConfig[],
-  resolvedImages: Record<string, string>
+  resolvedImages: Record<string, string>,
+  layerCrops: LayerCropLookup = {}
 ): string {
   const tint = avatarConfig.tintColor || '#38bdf8';
   const bgData = backgroundId ? resolvedImages[backgroundId] : null;
@@ -781,7 +810,7 @@ export function buildProfileSvg(
           cy = 380;
           break;
       }
-      return `<image href="${cData}" x="${cx}" y="${cy}" width="${cw}" height="${ch}" />`;
+      return buildLayerImageTag(cData, cx, cy, cw, ch, layerCrops[c.critterId]);
     })
     .join('\n');
 
@@ -798,7 +827,7 @@ export function buildProfileSvg(
   <!-- Background Layer -->
   ${
     bgData
-      ? `<image href="${bgData}" x="0" y="0" width="512" height="512" preserveAspectRatio="xMidYMid slice"/>`
+      ? buildLayerImageTag(bgData, 0, 0, 512, 512, layerCrops[backgroundId], 'preserveAspectRatio="xMidYMid slice"')
       : `<rect width="512" height="512" fill="url(#profile-bg)"/>`
   }
 
@@ -806,14 +835,20 @@ export function buildProfileSvg(
   <g id="avatar-rig">
     ${
       silhouetteData
-        ? `<image href="${silhouetteData}" x="56" y="56" width="400" height="400" ${
+        ? buildLayerImageTag(
+            silhouetteData,
+            56,
+            56,
+            400,
+            400,
+            layerCrops[avatarConfig.silhouetteId],
             avatarConfig.tintColor ? 'filter="url(#profile-tint)"' : ''
-          }/>`
+          )
         : `<!-- Vector Silhouette Fallback -->
            <circle cx="256" cy="200" r="88" fill="${escapeXml(tint)}"/>
            <ellipse cx="256" cy="380" rx="140" ry="100" fill="${escapeXml(tint)}"/>`
     }
-    ${renderAvatarOverlayImages(avatarConfig, resolvedImages, 56, 56, 400, 400, true)}
+    ${renderAvatarOverlayImages(avatarConfig, resolvedImages, 56, 56, 400, 400, true, layerCrops)}
   </g>
 
   <!-- Attached Critters -->
@@ -822,7 +857,7 @@ export function buildProfileSvg(
   <!-- Rarity Frame HUD Overlay -->
   ${
     frameData
-      ? `<image href="${frameData}" x="0" y="0" width="512" height="512" />`
+      ? buildLayerImageTag(frameData, 0, 0, 512, 512, layerCrops[frameId])
       : `<rect x="8" y="8" width="496" height="496" rx="24" fill="none" stroke="rgba(99, 102, 241, 0.4)" stroke-width="8"/>`
   }
 </svg>`.trim();
@@ -835,7 +870,8 @@ export function buildLandscapeSvg(
   avatarConfig: AvatarConfig,
   landscapeConfig: LandscapeConfig,
   critters: CritterConfig[],
-  resolvedImages: Record<string, string>
+  resolvedImages: Record<string, string>,
+  layerCrops: LayerCropLookup = {}
 ): string {
   const landscapeData = landscapeConfig.landscapeId
     ? resolvedImages[landscapeConfig.landscapeId]
@@ -871,7 +907,7 @@ export function buildLandscapeSvg(
   <!-- Habitat Landscape Scene -->
   ${
     landscapeData
-      ? `<image href="${landscapeData}" x="0" y="0" width="1920" height="1080" preserveAspectRatio="xMidYMid slice"/>`
+      ? buildLayerImageTag(landscapeData, 0, 0, 1920, 1080, layerCrops[landscapeConfig.landscapeId], 'preserveAspectRatio="xMidYMid slice"')
       : `<rect width="1920" height="1080" fill="url(${isNight ? '#landscape-night-sky' : '#landscape-day-sky'})"/>
          <ellipse cx="960" cy="980" rx="900" ry="240" fill="${isNight ? '#064e3b' : '#15803d'}"/>`
   }
@@ -887,13 +923,19 @@ export function buildLandscapeSvg(
   <g transform="translate(${posX}, ${posY})">
     ${
       silhouetteData
-        ? `<image href="${silhouetteData}" x="0" y="0" width="${avatarWidth}" height="${avatarHeight}" ${
+        ? buildLayerImageTag(
+            silhouetteData,
+            0,
+            0,
+            avatarWidth,
+            avatarHeight,
+            layerCrops[avatarConfig.silhouetteId],
             avatarConfig.tintColor ? 'filter="url(#landscape-tint)"' : ''
-          }/>`
+          )
         : `<circle cx="${avatarWidth / 2}" cy="${avatarHeight * 0.4}" r="${avatarWidth * 0.18}" fill="${escapeXml(tint)}"/>
            <ellipse cx="${avatarWidth / 2}" cy="${avatarHeight * 0.8}" rx="${avatarWidth * 0.28}" ry="${avatarHeight * 0.22}" fill="${escapeXml(tint)}"/>`
     }
-    ${renderAvatarOverlayImages(avatarConfig, resolvedImages, 0, 0, avatarWidth, avatarHeight)}
+    ${renderAvatarOverlayImages(avatarConfig, resolvedImages, 0, 0, avatarWidth, avatarHeight, false, layerCrops)}
 
     <!-- Critters on Scene -->
     ${critters
@@ -901,7 +943,7 @@ export function buildLandscapeSvg(
         const cData = resolvedImages[c.critterId];
         if (!cData) return '';
         const offset = (i + 1) * 90;
-        return `<image href="${cData}" x="${avatarWidth - 40 + offset}" y="${avatarHeight * 0.5}" width="120" height="120" />`;
+        return buildLayerImageTag(cData, avatarWidth - 40 + offset, avatarHeight * 0.5, 120, 120, layerCrops[c.critterId]);
       })
       .join('\n')}
   </g>
@@ -926,7 +968,15 @@ export function buildCustomManifestSvg(
     .map((layer) => {
       const imgData = resolvedImages[layer.itemId];
       if (!imgData) return '';
-      return `<image href="${imgData}" x="${layer.bounds.x}" y="${layer.bounds.y}" width="${layer.bounds.width}" height="${layer.bounds.height}" opacity="${layer.opacity ?? 1}" />`;
+      return buildLayerImageTag(
+        imgData,
+        layer.bounds.x,
+        layer.bounds.y,
+        layer.bounds.width,
+        layer.bounds.height,
+        layer.crop,
+        `opacity="${layer.opacity ?? 1}"`
+      );
     })
     .join('\n');
 
@@ -1166,18 +1216,31 @@ export async function handlePrerenderRequest(request: Request, env?: Env): Promi
   );
 
   // 4. Flatten and composite images into 3 distinct targets using WebAssembly
-  // Supports custom manifests when provided (BUG_0004)
-  const chipSvg = body.manifest
-    ? buildCustomManifestSvg(body.manifest, resolvedImages, 128, 128)
-    : buildChipSvg(avatarConfig, resolvedImages, frameId, backgroundId);
+  // Studio saves ship both the specialized loadout config and the shared composite
+  // manifest: the manifest supplies per-layer sprite-sheet crop metadata while the
+  // specialized builders own target layout (chip circle, profile card, habitat scene).
+  // Manifest-only requests (external consumers) render via the custom path (BUG_0004).
+  const layerCrops: LayerCropLookup = {};
+  for (const layer of body.manifest?.layers ?? []) {
+    if (layer.itemId && layer.crop) {
+      layerCrops[layer.itemId] = layer.crop;
+    }
+  }
 
-  const profileSvg = body.manifest
-    ? buildCustomManifestSvg(body.manifest, resolvedImages, 512, 512)
-    : buildProfileSvg(avatarConfig, frameId, backgroundId, critters, resolvedImages);
+  const hasStudioConfig = Boolean(body.avatarConfig || rawLoadout.avatarConfig);
+  const useCustomManifest = Boolean(body.manifest?.layers?.length) && !hasStudioConfig;
 
-  const landscapeSvg = body.manifest
-    ? buildCustomManifestSvg(body.manifest, resolvedImages, 1920, 1080)
-    : buildLandscapeSvg(avatarConfig, landscapeConfig, critters, resolvedImages);
+  const chipSvg = useCustomManifest
+    ? buildCustomManifestSvg(body.manifest!, resolvedImages, 128, 128)
+    : buildChipSvg(avatarConfig, resolvedImages, frameId, backgroundId, layerCrops);
+
+  const profileSvg = useCustomManifest
+    ? buildCustomManifestSvg(body.manifest!, resolvedImages, 512, 512)
+    : buildProfileSvg(avatarConfig, frameId, backgroundId, critters, resolvedImages, layerCrops);
+
+  const landscapeSvg = useCustomManifest
+    ? buildCustomManifestSvg(body.manifest!, resolvedImages, 1920, 1080)
+    : buildLandscapeSvg(avatarConfig, landscapeConfig, critters, resolvedImages, layerCrops);
 
   const [chipWebp, profileWebp, landscapeWebp] = await Promise.all([
     renderSvgToWebp(chipSvg, 128, 128, quality, env),
