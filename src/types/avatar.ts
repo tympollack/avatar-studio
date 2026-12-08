@@ -22,11 +22,14 @@ export type CosmeticLayerType =
   | 'background'
   | 'avatar_body'
   | 'avatar_base'
+  | 'avatar_face'
   | 'avatar_eyes'
   | 'avatar_mouth'
   | 'avatar_hair'
   | 'avatar_clothing'
   | 'avatar_outfit'
+  | 'avatar_pants'
+  | 'avatar_shoes'
   | 'avatar_hat'
   | 'avatar_accessory'
   | 'avatar_hand'
@@ -50,11 +53,17 @@ export function normalizeLayerType(rawCategory: string | undefined | null): Cosm
   const clean = rawCategory.toLowerCase().trim().replace(/[- ]/g, '_');
   switch (clean) {
     case 'base':
+    case 'skin':
+    case 'skins':
     case 'avatar_base':
       return 'avatar_base';
     case 'body':
     case 'avatar_body':
       return 'avatar_body';
+    case 'face':
+    case 'faces':
+    case 'avatar_face':
+      return 'avatar_face';
     case 'hair':
     case 'avatar_hair':
       return 'avatar_hair';
@@ -68,12 +77,27 @@ export function normalizeLayerType(rawCategory: string | undefined | null): Cosm
     case 'clothing':
     case 'garment':
     case 'garments':
+    case 'shirt':
+    case 'shirts':
+    case 'top':
+    case 'tops':
     case 'avatar_clothing':
       return 'avatar_clothing';
     case 'outfit':
     case 'outfits':
     case 'avatar_outfit':
       return 'avatar_outfit';
+    case 'pant':
+    case 'pants':
+    case 'trousers':
+    case 'bottoms':
+    case 'avatar_pants':
+      return 'avatar_pants';
+    case 'shoe':
+    case 'shoes':
+    case 'footwear':
+    case 'avatar_shoes':
+      return 'avatar_shoes';
     case 'hat':
     case 'hats':
     case 'headwear':
@@ -159,6 +183,15 @@ export interface AvatarConfig {
 
   /** Optional clothing / garment overlay asset ID. */
   clothingId?: string;
+
+  /** Optional modular trousers / pants overlay asset ID. */
+  pantsId?: string;
+
+  /** Optional modular footwear / shoes overlay asset ID. */
+  shoesId?: string;
+
+  /** Optional modular face expression overlay asset ID. */
+  faceId?: string;
 
   /** Optional modular eyes asset ID. */
   eyesId?: string;
@@ -292,6 +325,21 @@ export interface CompositingBounds {
   height: number;
 }
 
+/**
+ * Sprite-sheet crop window for packed atlas assets.
+ * `x/y/width/height` describe the sprite frame within the sheet;
+ * `sheetWidth/sheetHeight` are the full sheet pixel dimensions required
+ * to scale the crop correctly during compositing.
+ */
+export interface SpriteSheetCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  sheetWidth: number;
+  sheetHeight: number;
+}
+
 /** Z-order rendering specification for a single asset layer. */
 export interface AssetLayer {
   /** Reference to a CosmeticItem.id. */
@@ -308,6 +356,13 @@ export interface AssetLayer {
 
   /** Opacity (0–1) applied during compositing. */
   opacity: number;
+
+  /** Optional sprite-sheet crop for packed atlas assets. When set, only the
+   * crop window of the source image is rendered into `bounds`. */
+  crop?: SpriteSheetCrop;
+
+  /** Optional tint hex color applied to this layer (e.g. silhouette tint). */
+  tintColor?: string;
 }
 
 /** Full compositing manifest consumed by the pre-render edge worker. */

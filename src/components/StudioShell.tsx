@@ -26,7 +26,7 @@ import type { CanvasState } from '../store/canvasStore';
 import { useCanvasStore } from '../store/canvasStore';
 import { AvatarCanvasStage } from './canvas/AvatarCanvasStage';
 import { InspectorDrawer } from './inspector/InspectorDrawer';
-import type { CosmeticItem, UserCosmeticLoadout } from '../types/avatar';
+import type { CosmeticItem, UserCosmeticLoadout, RenderUrls } from '../types/avatar';
 import { normalizeLayerType } from '../types/avatar';
 import {
   exportAvatarBadges,
@@ -34,6 +34,11 @@ import {
   preloadImages,
   waitForStageReadiness,
 } from '../utils/exportBadge';
+import {
+  buildAvatarCompositeManifest,
+  buildKenneyManifestCatalog,
+  resolveManifestAssetUrl,
+} from '../utils/assetManifest';
 
 export { ToastWarning };
 
@@ -94,7 +99,12 @@ const CatalogLoader: React.FC<CatalogLoaderProps> = ({ userId, onWarning }) => {
           onWarning?.('Some modular assets from catalog CDN could not be loaded.');
         }
       }
-      if (!catalogData && !hubData) return;
+
+      const itemMap = new Map<string, CosmeticItem>();
+      // Seed baseline items from @digitalcanopy/assets R2 manifests first
+      for (const manifestItem of buildKenneyManifestCatalog()) {
+        itemMap.set(manifestItem.id, manifestItem);
+      }
 
       type CatalogAssetRow = {
         id: string;
@@ -115,7 +125,10 @@ const CatalogLoader: React.FC<CatalogLoaderProps> = ({ userId, onWarning }) => {
           row.asset_key.replace(/^avatar-/, '').replace(/-/g, ' '),
         assetUrl: row.cdn_url,
         rarity: ((row.metadata?.rarity as string) ?? 'standard') as CosmeticItem['rarity'],
-        metadata: (row.metadata ?? {}) as Record<string, unknown>,
+        metadata: {
+          ...(row.metadata ?? {}),
+          asset_key: row.asset_key,
+        },
       }));
 
       type HubCatalogRow = {
@@ -138,7 +151,6 @@ const CatalogLoader: React.FC<CatalogLoaderProps> = ({ userId, onWarning }) => {
         metadata: (row.metadata ?? {}) as Record<string, unknown>,
       }));
 
-      const itemMap = new Map<string, CosmeticItem>();
       for (const item of catalogItems) {
         itemMap.set(item.id, item);
       }
@@ -231,10 +243,13 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
       { slot: 'background', id: currentState.backgroundId },
       { slot: 'landscape', id: currentState.landscapeConfig.landscapeId },
       { slot: 'silhouette', id: currentState.avatarConfig.silhouetteId },
+      { slot: 'pants', id: currentState.avatarConfig.pantsId },
+      { slot: 'shoes', id: currentState.avatarConfig.shoesId },
+      { slot: 'clothing', id: currentState.avatarConfig.clothingId },
+      { slot: 'face', id: currentState.avatarConfig.faceId },
       { slot: 'eyes', id: currentState.avatarConfig.eyesId },
       { slot: 'mouth', id: currentState.avatarConfig.mouthId },
       { slot: 'hair', id: currentState.avatarConfig.hairId },
-      { slot: 'clothing', id: currentState.avatarConfig.clothingId },
       { slot: 'hat', id: currentState.avatarConfig.hatId },
       { slot: 'accessory', id: currentState.avatarConfig.accessoryId },
       { slot: 'handRig', id: currentState.avatarConfig.handRigId },
@@ -247,11 +262,11 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
 
     for (const { slot, id } of activeSlots) {
       if (id) {
-        const item = currentState.catalogIndex[id];
-        if (!item || !item.assetUrl) {
+        const resolvedUrl = resolveManifestAssetUrl(id, currentState.catalogIndex);
+        if (!resolvedUrl) {
           missingAssetIds.push(`${slot}:${id}`);
         } else {
-          urls.push(item.assetUrl);
+          urls.push(resolvedUrl);
         }
       }
     }
@@ -294,6 +309,67 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
           }
         }
 
+        const version = Date.now();
+        let renderUrls: RenderUrls = {
+          chip,
+          profile,
+          landscape: '',
+          version,
+        };
+
+        // Attempt edge headless prerender pipeline for multi-resolution WebP generation
+        try {
+          const assetUrls: Record<string, string> = {};
+          for (const [id, item] of Object.entries(state.catalogIndex)) {
+            if (item?.assetUrl) {
+              assetUrls[id] = item.assetUrl;
+            }
+          }
+
+          // Shared single-source-of-truth layer assembly: the manifest carries the
+          // canvas z-order, sprite-sheet crops, and tint metadata so edge prerendering
+          // composites exactly what the stage displays.
+          const manifest = buildAvatarCompositeManifest({
+            frameId: state.frameId,
+            backgroundId: state.backgroundId,
+            landscapeId: state.landscapeConfig.landscapeId,
+            anchorCoordinates: state.landscapeConfig.anchorCoordinates,
+            avatarConfig: state.avatarConfig,
+            critters: state.critters,
+            catalogIndex: state.catalogIndex,
+          });
+
+          const res = await fetch('/api/prerender', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              userId: session.user.id,
+              version,
+              frameId: state.frameId,
+              backgroundId: state.backgroundId,
+              avatarConfig: state.avatarConfig,
+              critters: state.critters,
+              landscapeConfig: state.landscapeConfig,
+              assetUrls,
+              manifest,
+            }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.renderUrls) {
+              renderUrls = data.renderUrls;
+            }
+          }
+        } catch (edgeErr) {
+          console.warn(
+            '[StudioEditor] Edge prerender pipeline unavailable, falling back to client badges:',
+            edgeErr
+          );
+        }
+
         const loadoutPayload = {
           userId: session.user.id,
           frameId: state.frameId,
@@ -301,12 +377,7 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
           avatarConfig: state.avatarConfig,
           critters: state.critters,
           landscapeConfig: state.landscapeConfig,
-          renderUrls: {
-            chip,
-            profile,
-            landscape: '',
-            version: Date.now(),
-          },
+          renderUrls,
         };
 
         const { error } = await supabase
@@ -315,6 +386,9 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
           .upsert({
             user_id: session.user.id,
             loadout: loadoutPayload,
+            render_chip_url: renderUrls.chip,
+            render_profile_url: renderUrls.profile,
+            render_landscape_url: renderUrls.landscape,
             updated_at: new Date().toISOString(),
           });
 
