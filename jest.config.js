@@ -26,6 +26,7 @@ export default {
   moduleNameMapper: {
     '^react-konva$': '<rootDir>/tests/__mocks__/react-konva.ts',
     '^konva/lib/filters/RGB$': '<rootDir>/tests/__mocks__/konva/lib/filters/RGB.ts',
+    '^.+\\.wasm$': '<rootDir>/tests/__mocks__/wasmModule.ts',
     '^@/(.*)$': '<rootDir>/src/$1',
   },
 };
