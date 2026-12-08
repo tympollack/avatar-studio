@@ -16,6 +16,7 @@ import {
   ensureWasmInitialized,
   resetWasmState,
   getPrerenderCorsHeaders,
+  parseWebpDimensions,
   type Env,
   type R2BucketLike,
   type R2PutOptions,
@@ -642,7 +643,7 @@ describe('TASK-AVATAR-WORKER-COMPOSITOR: Headless Pre-Rendering Worker', () => {
   });
 
   it('BUG_0002: manifest-only renders preserve existing saved cosmetics in hub.user_cosmetic_loadouts', async () => {
-    const savedRow = {
+    const savedRow: Record<string, any> = {
       user_id: TEST_USER_ID,
       loadout: {
         userId: TEST_USER_ID,
@@ -659,10 +660,17 @@ describe('TASK-AVATAR-WORKER-COMPOSITOR: Headless Pre-Rendering Worker', () => {
           anchorCoordinates: { x: 0.4, y: 0.7 },
           theme: 'night',
         },
+        renderUrls: {
+          chip: 'https://assets.sunshade.icu/renders/old/chip.webp',
+          profile: 'https://assets.sunshade.icu/renders/old/profile.webp',
+          landscape: 'https://assets.sunshade.icu/renders/old/landscape.webp',
+          version: 100,
+        },
       },
       render_chip_url: 'https://assets.sunshade.icu/renders/old/chip.webp',
       render_profile_url: 'https://assets.sunshade.icu/renders/old/profile.webp',
       render_landscape_url: 'https://assets.sunshade.icu/renders/old/landscape.webp',
+      updated_at: '2026-12-01T00:00:00.000Z',
     };
 
     const manifestSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#22c55e"/></svg>`;
@@ -685,15 +693,19 @@ describe('TASK-AVATAR-WORKER-COMPOSITOR: Headless Pre-Rendering Worker', () => {
         const method = (init?.method || 'GET').toUpperCase();
         const body = init?.body ? JSON.parse(String(init.body)) : null;
         dbRequests.push({ method, url, body });
-        if (method === 'PATCH') {
-          Object.assign(savedRow, body);
-        } else if (method === 'POST') {
-          Object.assign(savedRow, body);
+        if (method === 'GET') {
+          return new Response(JSON.stringify(savedRow), {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.pgrst.object+json' },
+          });
         }
-        return new Response(JSON.stringify([savedRow]), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
+        if (method === 'PATCH' || method === 'POST') {
+          Object.assign(savedRow, body);
+          return new Response(JSON.stringify([savedRow]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
       }
       return new Response('Not Found', { status: 404 });
     }) as typeof fetch;
@@ -734,7 +746,9 @@ describe('TASK-AVATAR-WORKER-COMPOSITOR: Headless Pre-Rendering Worker', () => {
 
       const response = await handlePrerenderRequest(request, envWithSupabase);
       expect(response.status).toBe(200);
-      expect(dbRequests.length).toBeGreaterThan(0);
+      const resJson = (await response.json()) as any;
+      expect(resJson.persisted).toBe(true);
+      expect(dbRequests.some((r) => r.method === 'PATCH')).toBe(true);
 
       // Saved configuration must remain completely intact (not overwritten with empty defaults)
       expect(savedRow.loadout.frameId).toBe('frame_legendary');
@@ -745,9 +759,10 @@ describe('TASK-AVATAR-WORKER-COMPOSITOR: Headless Pre-Rendering Worker', () => {
       ]);
       expect(savedRow.loadout.landscapeConfig.landscapeId).toBe('landscape_meadow');
 
-      // Only render URLs were updated
+      // Both dedicated render URL columns and loadout.renderUrls JSONB must be updated
       expect(savedRow.render_chip_url).toContain('1731600000000/chip.webp');
-      expect(dbRequests[0].body.loadout).toBeUndefined();
+      expect(savedRow.loadout.renderUrls.chip).toContain('1731600000000/chip.webp');
+      expect(savedRow.loadout.renderUrls.version).toBe(1731600000000);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1043,5 +1058,338 @@ describe('TASK-AVATAR-WORKER-COMPOSITOR: Headless Pre-Rendering Worker', () => {
     });
     const oversizedRes = await handlePrerenderRequest(oversizedReq, mockEnv);
     expect(oversizedRes.status).toBe(413);
+  });
+
+  // ──────────────────────────────────────────────
+  // PR #24 Devin Review Follow-Up Fixes (4 bugs + 1 security)
+  // ──────────────────────────────────────────────
+
+  it('PR24_BUG_0001: reports persisted=false when first-time manifest-only render matches zero DB rows', async () => {
+    const manifestSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#3b82f6"/></svg>`;
+    mockStorage.set('first_manifest_layer.svg', {
+      buffer: new TextEncoder().encode(manifestSvg).buffer,
+    });
+
+    const originalFetch = globalThis.fetch;
+    const dbCalls: string[] = [];
+
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.includes('/auth/v1/user')) {
+        return new Response(JSON.stringify({ id: TEST_USER_ID }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/user_cosmetic_loadouts')) {
+        const method = (init?.method || 'GET').toUpperCase();
+        dbCalls.push(method);
+        // Simulate PostgREST maybeSingle() 0-row response (HTTP 200 empty array)
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const envWithSupabase: Env = {
+        ...mockEnv,
+        SUPABASE_URL: 'https://db.sunshade.icu',
+        SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key',
+      };
+
+      const request = new Request('https://avatar.sunshade.icu/api/prerender', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${MOCK_JWT}`,
+        },
+        body: JSON.stringify({
+          userId: TEST_USER_ID,
+          version: 1731610000000,
+          manifest: {
+            outputWidth: 512,
+            outputHeight: 512,
+            format: 'webp',
+            quality: 90,
+            layers: [
+              {
+                itemId: 'first_manifest_layer.svg',
+                layerType: 'background',
+                bounds: { x: 0, y: 0, width: 512, height: 512 },
+                zIndex: 1,
+                opacity: 1,
+              },
+            ],
+          },
+        }),
+      });
+
+      const response = await handlePrerenderRequest(request, envWithSupabase);
+      expect(response.status).toBe(200);
+      const data = (await response.json()) as any;
+      expect(data.success).toBe(true);
+      expect(data.persisted).toBe(false);
+      expect(dbCalls).toEqual(['GET']);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('PR24_BUG_0002 & BUG_0003: merges partial frame-only save and prevents concurrent save overwrite via CAS', async () => {
+    const dbRow: Record<string, any> = {
+      user_id: TEST_USER_ID,
+      loadout: {
+        userId: TEST_USER_ID,
+        frameId: 'frame_silver',
+        backgroundId: 'bg_aurora',
+        avatarConfig: {
+          silhouetteId: 'avatar_classic',
+          clothingId: 'garment_coat',
+        },
+        critters: [{ critterId: 'critter_owl', perchLocation: 'hover' }],
+        landscapeConfig: {
+          landscapeId: 'landscape_peaks',
+          anchorCoordinates: { x: 0.5, y: 0.75 },
+          theme: 'day',
+        },
+        renderUrls: {
+          chip: 'https://assets.sunshade.icu/renders/old/chip.webp',
+          profile: 'https://assets.sunshade.icu/renders/old/profile.webp',
+          landscape: 'https://assets.sunshade.icu/renders/old/landscape.webp',
+          version: 100,
+        },
+      },
+      render_chip_url: 'https://assets.sunshade.icu/renders/old/chip.webp',
+      render_profile_url: 'https://assets.sunshade.icu/renders/old/profile.webp',
+      render_landscape_url: 'https://assets.sunshade.icu/renders/old/landscape.webp',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    };
+
+    let patchAttempts = 0;
+    const originalFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.includes('/auth/v1/user')) {
+        return new Response(JSON.stringify({ id: TEST_USER_ID }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/user_cosmetic_loadouts')) {
+        const method = (init?.method || 'GET').toUpperCase();
+        if (method === 'GET') {
+          return new Response(JSON.stringify(structuredClone(dbRow)), {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.pgrst.object+json' },
+          });
+        }
+        if (method === 'PATCH') {
+          patchAttempts += 1;
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          // Simulate a concurrent cosmetic save landing right before the first PATCH
+          if (patchAttempts === 1) {
+            dbRow.loadout.backgroundId = 'bg_concurrent_eclipse';
+            dbRow.updated_at = '2026-12-01T00:00:05.000Z';
+            // CAS filter updated_at=eq.2026-12-01T00:00:00.000Z matches 0 rows!
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          // Second PATCH matches the new updated_at and preserves the concurrent change
+          if (url.includes(encodeURIComponent(dbRow.updated_at)) || url.includes(dbRow.updated_at)) {
+            Object.assign(dbRow, body);
+            return new Response(JSON.stringify([dbRow]), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const envWithSupabase: Env = {
+        ...mockEnv,
+        SUPABASE_URL: 'https://db.sunshade.icu',
+        SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key',
+      };
+
+      const request = new Request('https://avatar.sunshade.icu/api/prerender', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${MOCK_JWT}`,
+        },
+        body: JSON.stringify({
+          userId: TEST_USER_ID,
+          version: 1731620000000,
+          frameId: 'frame_gold',
+        }),
+      });
+
+      const response = await handlePrerenderRequest(request, envWithSupabase);
+      expect(response.status).toBe(200);
+      const data = (await response.json()) as any;
+      expect(data.persisted).toBe(true);
+      expect(patchAttempts).toBe(2);
+
+      // Frame updated, omitted fields preserved, concurrent background change NOT overwritten!
+      expect(dbRow.loadout.frameId).toBe('frame_gold');
+      expect(dbRow.loadout.backgroundId).toBe('bg_concurrent_eclipse');
+      expect(dbRow.loadout.avatarConfig.clothingId).toBe('garment_coat');
+      expect(dbRow.loadout.critters).toEqual([
+        { critterId: 'critter_owl', perchLocation: 'hover' },
+      ]);
+      expect(dbRow.loadout.renderUrls.version).toBe(1731620000000);
+      expect(dbRow.render_profile_url).toContain('1731620000000/profile.webp');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('PR24_BUG_0004: renders remote GIF cosmetics with image/gif data URI and non-transparent pixels', async () => {
+    // 4x4 solid blue (0, 128, 255, 255) GIF89a image
+    const blueGifB64 =
+      'R0lGODlhBAAEAIAAAExpcQCA/yH/C05FVFNDQVBFMi4wAwEAAAAh+QQFAAAAACwAAAAABAAEAAACBIyPGQUAOw==';
+    const blueGifBytes = Uint8Array.from(atob(blueGifB64), (c) => c.charCodeAt(0));
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://assets.sunshade.icu/frames/blue_frame.gif') {
+        return new Response(blueGifBytes.slice().buffer, {
+          status: 200,
+          headers: { 'content-type': 'image/gif' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const gifAsset = await fetchLayerAsset(
+        'https://assets.sunshade.icu/frames/blue_frame.gif',
+        mockEnv
+      );
+      expect(gifAsset).not.toBeNull();
+      expect(gifAsset?.format).toBe('gif');
+      expect(gifAsset?.dataUri.startsWith('data:image/gif;base64,')).toBe(true);
+
+      const gifManifest: CompositeManifest = {
+        outputWidth: 32,
+        outputHeight: 32,
+        format: 'webp',
+        quality: 90,
+        layers: [
+          {
+            itemId: 'gif_bg',
+            layerType: 'background',
+            bounds: { x: 0, y: 0, width: 32, height: 32 },
+            zIndex: 1,
+            opacity: 1,
+          },
+        ],
+      };
+      const webpOut = await renderSvgToWebp(
+        buildCustomManifestSvg(gifManifest, { gif_bg: gifAsset!.dataUri }, 32, 32),
+        32,
+        32,
+        90,
+        mockEnv
+      );
+      const decoded = await decodeWebp(webpOut.buffer);
+      const centerIdx = (16 * 32 + 16) * 4;
+      expect(decoded.data[centerIdx + 3]).toBeGreaterThan(200); // Alpha
+      expect(decoded.data[centerIdx + 2]).toBeGreaterThan(200); // Blue
+      expect(decoded.data[centerIdx]).toBeLessThan(60); // Red
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('PR24_SEC_0001: parses WebP dimensions and enforces per-layer and cumulative decoded memory budgets', async () => {
+    // 1. Verify real lossless WebP dimension parsing
+    const smallRgba = new Uint8ClampedArray(12 * 10 * 4).fill(255);
+    const smallWebp = new Uint8Array(
+      await encodeWebp(
+        { data: smallRgba, width: 12, height: 10, colorSpace: 'srgb' } as ImageData,
+        { lossless: 1 }
+      )
+    );
+    expect(parseWebpDimensions(smallWebp)).toEqual({ width: 12, height: 10 });
+
+    // 2. Synthetic VP8X WebP claiming 4096x4096 (> MAX_WEBP_DIMENSION 2560 & > 16MB RGBA)
+    const bombWebp = new Uint8Array(30);
+    bombWebp.set([0x52, 0x49, 0x46, 0x46, 22, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]); // RIFF....WEBP
+    bombWebp.set([0x56, 0x50, 0x38, 0x58, 10, 0, 0, 0], 12); // VP8X chunk
+    const wMinus1 = 4095;
+    const hMinus1 = 4095;
+    bombWebp[24] = wMinus1 & 0xff;
+    bombWebp[25] = (wMinus1 >> 8) & 0xff;
+    bombWebp[26] = (wMinus1 >> 16) & 0xff;
+    bombWebp[27] = hMinus1 & 0xff;
+    bombWebp[28] = (hMinus1 >> 8) & 0xff;
+    bombWebp[29] = (hMinus1 >> 16) & 0xff;
+    expect(parseWebpDimensions(bombWebp)).toEqual({ width: 4096, height: 4096 });
+
+    mockStorage.set('assets/bomb.webp', { buffer: bombWebp.buffer });
+    const rejectedBomb = await fetchLayerAsset('assets/bomb.webp', mockEnv);
+    expect(rejectedBomb).toBeNull();
+
+    // 3. Cumulative memory budget across multiple real 1920x1080 WebP layers (4 * 8.3MB > 24MB)
+    const hdRgba = new Uint8ClampedArray(1920 * 1080 * 4);
+    for (let i = 0; i < hdRgba.length; i += 4) {
+      hdRgba[i] = 16;
+      hdRgba[i + 1] = 185;
+      hdRgba[i + 2] = 129;
+      hdRgba[i + 3] = 255;
+    }
+    const hdWebp = await encodeWebp(
+      { data: hdRgba, width: 1920, height: 1080, colorSpace: 'srgb' } as ImageData,
+      { lossless: 1 }
+    );
+    expect(parseWebpDimensions(new Uint8Array(hdWebp))).toEqual({ width: 1920, height: 1080 });
+
+    const layers = Array.from({ length: 4 }, (_, i) => {
+      const key = `assets/huge_landscape_${i}.webp`;
+      mockStorage.set(key, { buffer: hdWebp.slice(0) });
+      return {
+        itemId: key,
+        layerType: 'landscape' as const,
+        bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        zIndex: i,
+        opacity: 1,
+      };
+    });
+
+    const oomRequest = new Request('https://avatar.sunshade.icu/api/prerender', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${MOCK_JWT}`,
+      },
+      body: JSON.stringify({
+        userId: TEST_USER_ID,
+        manifest: {
+          outputWidth: 1920,
+          outputHeight: 1080,
+          format: 'webp',
+          quality: 90,
+          layers,
+        },
+      }),
+    });
+
+    const oomResponse = await handlePrerenderRequest(oomRequest, mockEnv);
+    expect(oomResponse.status).toBe(413);
   });
 });

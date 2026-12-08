@@ -425,8 +425,18 @@ const BLOCKED_ASSET_PATH_REGEX =
 const MAX_REMOTE_REDIRECT_HOPS = 5;
 const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 const MAX_PRERENDER_BODY_BYTES = 512 * 1024;
+const MAX_WEBP_DIMENSION = 2560;
+const MAX_WEBP_LAYER_PIXELS = 2048 * 2048;
+const MAX_TOTAL_WEBP_DECODED_BYTES = 24 * 1024 * 1024;
+const ASSET_FETCH_CONCURRENCY = 4;
 
-type SupportedRasterOrVectorFormat = 'svg' | 'png' | 'jpeg' | 'webp';
+type SupportedRasterOrVectorFormat = 'svg' | 'png' | 'jpeg' | 'webp' | 'gif';
+
+export interface WebpDecodeBudget {
+  usedBytes: number;
+  maxBytes: number;
+  exceeded?: boolean;
+}
 
 /**
  * Validates that an asset ID, R2 key, or URL pathname does not contain traversal
@@ -522,6 +532,17 @@ function detectImageFormat(bytes: Uint8Array, hint?: string): SupportedRasterOrV
   ) {
     return 'webp';
   }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 && // 'G'
+    bytes[1] === 0x49 && // 'I'
+    bytes[2] === 0x46 && // 'F'
+    bytes[3] === 0x38 && // '8'
+    (bytes[4] === 0x37 || bytes[4] === 0x39) && // '7' or '9'
+    bytes[5] === 0x61 // 'a'
+  ) {
+    return 'gif';
+  }
   if (bytes.length > 0) {
     try {
       const prefix = new TextDecoder('utf-8', { fatal: false })
@@ -540,8 +561,77 @@ function detectImageFormat(bytes: Uint8Array, hint?: string): SupportedRasterOrV
   const lower = (hint || '').toLowerCase();
   if (lower.includes('svg')) return 'svg';
   if (lower.includes('webp')) return 'webp';
+  if (lower.includes('gif')) return 'gif';
   if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpeg';
   return 'png';
+}
+
+/**
+ * Parses canvas width and height from a WebP RIFF container header (VP8X, VP8, VP8L)
+ * prior to WebAssembly decoding so decompression bombs are rejected without allocating RGBA buffers.
+ */
+export function parseWebpDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (
+    bytes.length < 21 ||
+    bytes[0] !== 0x52 ||
+    bytes[1] !== 0x49 ||
+    bytes[2] !== 0x46 ||
+    bytes[3] !== 0x46 ||
+    bytes[8] !== 0x57 ||
+    bytes[9] !== 0x45 ||
+    bytes[10] !== 0x42 ||
+    bytes[11] !== 0x50
+  ) {
+    return null;
+  }
+
+  const chunkId = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  const payloadOffset = 20;
+
+  if (chunkId === 'VP8X' && bytes.length >= 30) {
+    const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+    const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+    return { width, height };
+  }
+
+  if (chunkId === 'VP8 ' && bytes.length >= payloadOffset + 10) {
+    if (
+      bytes[payloadOffset + 3] === 0x9d &&
+      bytes[payloadOffset + 4] === 0x01 &&
+      bytes[payloadOffset + 5] === 0x2a
+    ) {
+      const width = (bytes[payloadOffset + 6] | (bytes[payloadOffset + 7] << 8)) & 0x3fff;
+      const height = (bytes[payloadOffset + 8] | (bytes[payloadOffset + 9] << 8)) & 0x3fff;
+      return { width, height };
+    }
+  }
+
+  if (chunkId === 'VP8L' && bytes.length >= payloadOffset + 5) {
+    if (bytes[payloadOffset] === 0x2f) {
+      const bits =
+        (bytes[payloadOffset + 1] |
+          (bytes[payloadOffset + 2] << 8) |
+          (bytes[payloadOffset + 3] << 16) |
+          (bytes[payloadOffset + 4] << 24)) >>>
+        0;
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >>> 14) & 0x3fff) + 1;
+      return { width, height };
+    }
+  }
+
+  return null;
+}
+
+let webpTranscodeQueue: Promise<void> = Promise.resolve();
+
+function runSerializedWebpConversion<T>(task: () => Promise<T>): Promise<T> {
+  const next = webpTranscodeQueue.then(task, task);
+  webpTranscodeQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }
 
 const CRC32_TABLE = (() => {
@@ -689,7 +779,8 @@ async function encodeRgbaToPng(
 async function encodeAssetToDataUri(
   buffer: ArrayBuffer,
   hint: string,
-  env?: Env
+  env?: Env,
+  webpBudget?: WebpDecodeBudget
 ): Promise<{ dataUri: string; format: string } | null> {
   if (buffer.byteLength > MAX_ASSET_BYTES) {
     return null;
@@ -699,9 +790,48 @@ async function encodeAssetToDataUri(
   const detected = detectImageFormat(uint8, hint);
 
   if (detected === 'webp') {
-    await ensureWasmInitialized(env);
-    const decoded = await decodeWebp(uint8.slice().buffer);
-    const pngBytes = await encodeRgbaToPng(decoded.data, decoded.width, decoded.height);
+    const dims = parseWebpDimensions(uint8);
+    if (
+      !dims ||
+      dims.width <= 0 ||
+      dims.height <= 0 ||
+      dims.width > MAX_WEBP_DIMENSION ||
+      dims.height > MAX_WEBP_DIMENSION ||
+      dims.width * dims.height > MAX_WEBP_LAYER_PIXELS
+    ) {
+      if (webpBudget) webpBudget.exceeded = true;
+      return null;
+    }
+
+    const estimatedDecodedBytes = dims.width * dims.height * 4;
+    if (webpBudget) {
+      if (webpBudget.usedBytes + estimatedDecodedBytes > webpBudget.maxBytes) {
+        webpBudget.exceeded = true;
+        return null;
+      }
+      webpBudget.usedBytes += estimatedDecodedBytes;
+    }
+
+    const pngBytes = await runSerializedWebpConversion(async () => {
+      await ensureWasmInitialized(env);
+      const decoded = await decodeWebp(uint8.slice().buffer);
+      if (
+        decoded.width <= 0 ||
+        decoded.height <= 0 ||
+        decoded.width > MAX_WEBP_DIMENSION ||
+        decoded.height > MAX_WEBP_DIMENSION ||
+        decoded.width * decoded.height > MAX_WEBP_LAYER_PIXELS
+      ) {
+        return null;
+      }
+      return await encodeRgbaToPng(decoded.data, decoded.width, decoded.height);
+    });
+
+    if (!pngBytes) {
+      if (webpBudget) webpBudget.exceeded = true;
+      return null;
+    }
+
     return {
       dataUri: `data:image/png;base64,${uint8ToBase64(pngBytes)}`,
       format: 'png',
@@ -713,7 +843,9 @@ async function encodeAssetToDataUri(
       ? 'image/svg+xml'
       : detected === 'jpeg'
         ? 'image/jpeg'
-        : 'image/png';
+        : detected === 'gif'
+          ? 'image/gif'
+          : 'image/png';
 
   return {
     dataUri: `data:${mime};base64,${uint8ToBase64(uint8)}`,
@@ -751,7 +883,8 @@ async function fetchRemoteWithValidatedRedirects(initialUrl: string): Promise<Re
 export async function fetchLayerAsset(
   assetIdOrUrl: string | undefined | null,
   env?: Env,
-  assetUrls?: Record<string, string>
+  assetUrls?: Record<string, string>,
+  webpBudget?: WebpDecodeBudget
 ): Promise<{ dataUri: string; format: string } | null> {
   if (!assetIdOrUrl) return null;
 
@@ -825,7 +958,7 @@ export async function fetchLayerAsset(
       candidateKeys.push(mappedPath, `assets/${mappedPath}`, `private/assets/${mappedPath}`);
     }
 
-    const hasExt = /\.(png|webp|svg|jpe?g)$/i.test(candidateKey);
+    const hasExt = /\.(png|webp|svg|jpe?g|gif)$/i.test(candidateKey);
     if (hasExt) {
       candidateKeys.push(
         candidateKey,
@@ -839,11 +972,13 @@ export async function fetchLayerAsset(
         `private/assets/${candidateKey}.webp`,
         `private/assets/${candidateKey}.jpg`,
         `private/assets/${candidateKey}.jpeg`,
+        `private/assets/${candidateKey}.gif`,
         `assets/${candidateKey}.svg`,
         `assets/${candidateKey}.png`,
         `assets/${candidateKey}.webp`,
         `assets/${candidateKey}.jpg`,
         `assets/${candidateKey}.jpeg`,
+        `assets/${candidateKey}.gif`,
         candidateKey
       );
     }
@@ -877,7 +1012,7 @@ export async function fetchLayerAsset(
             return null;
           }
 
-          return await encodeAssetToDataUri(buffer, key, env);
+          return await encodeAssetToDataUri(buffer, key, env, webpBudget);
         } catch {
           return null;
         }
@@ -900,7 +1035,7 @@ export async function fetchLayerAsset(
       if (res && res.ok) {
         const hint = res.headers.get('content-type') || remoteTargetUrl;
         const buffer = await res.arrayBuffer();
-        return await encodeAssetToDataUri(buffer, hint, env);
+        return await encodeAssetToDataUri(buffer, hint, env, webpBudget);
       }
     } catch {
       // Fallback
@@ -1365,52 +1500,180 @@ export async function renderSvgToWebp(
 // Hub Database Sync Helper
 // ──────────────────────────────────────────────
 
+function getSupabaseConfig(env?: Env): { url: string; key: string } | null {
+  const nodeEnv = getNodeProcessEnv();
+  const url = env?.SUPABASE_URL || nodeEnv?.VITE_SUPABASE_URL;
+  const key =
+    env?.SUPABASE_SERVICE_ROLE_KEY ||
+    env?.SUPABASE_ANON_KEY ||
+    nodeEnv?.VITE_SUPABASE_ANON_KEY;
+  if (!url || !key) return null;
+  return { url, key };
+}
+
+async function fetchExistingHubLoadoutRow(
+  supabase: ReturnType<typeof createClient<any, any, any>>,
+  userId: string
+): Promise<{
+  row: { loadout?: Partial<UserCosmeticLoadout> | null; updated_at?: string | null } | null;
+  error?: string;
+}> {
+  const { data, error } = await supabase
+    .schema('hub')
+    .from('user_cosmetic_loadouts')
+    .select('loadout, updated_at')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (error) {
+    return { row: null, error: error.message };
+  }
+  return {
+    row: data as { loadout?: Partial<UserCosmeticLoadout> | null; updated_at?: string | null } | null,
+  };
+}
+
 export async function updateHubUserLoadout(
   userId: string,
   renderUrls: RenderUrls,
   loadoutPayload: Partial<UserCosmeticLoadout> | null,
-  env?: Env
-): Promise<{ success: boolean; error?: string }> {
-  const nodeEnv = getNodeProcessEnv();
-  const supabaseUrl = env?.SUPABASE_URL || nodeEnv?.VITE_SUPABASE_URL;
-  const supabaseKey =
-    env?.SUPABASE_SERVICE_ROLE_KEY ||
-    env?.SUPABASE_ANON_KEY ||
-    nodeEnv?.VITE_SUPABASE_ANON_KEY;
-
-  if (!supabaseUrl || !supabaseKey) {
-    return { success: false, error: 'Supabase credentials not configured in environment' };
+  env?: Env,
+  options?: { mergeExisting?: boolean }
+): Promise<{ success: boolean; persisted?: boolean; error?: string }> {
+  const cfg = getSupabaseConfig(env);
+  if (!cfg) {
+    return {
+      success: false,
+      persisted: false,
+      error: 'Supabase credentials not configured in environment',
+    };
   }
 
   try {
-    const supabase = createClient(supabaseUrl, supabaseKey, {
+    const supabase = createClient(cfg.url, cfg.key, {
       auth: { persistSession: false },
     });
 
     const nowIso = new Date().toISOString();
+    const MAX_CAS_ATTEMPTS = 3;
 
-    if (loadoutPayload === null) {
-      // Manifest-only render without explicit loadout config: update only render URLs
-      // so the user's saved loadout JSONB configuration is never overwritten with defaults.
-      const { error } = await supabase
-        .schema('hub')
-        .from('user_cosmetic_loadouts')
-        .update({
-          render_chip_url: renderUrls.chip,
-          render_profile_url: renderUrls.profile,
-          render_landscape_url: renderUrls.landscape,
-          updated_at: nowIso,
-        })
-        .eq('user_id', userId);
+    // 1. Manifest-only render OR partial cosmetic update:
+    //    Use optimistic concurrency (updated_at CAS) so we never overwrite a
+    //    concurrent cosmetic save or erase saved selections with empty defaults.
+    if (loadoutPayload === null || options?.mergeExisting) {
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        const { row: existingRow, error: fetchError } = await fetchExistingHubLoadoutRow(
+          supabase,
+          userId
+        );
+        if (fetchError) {
+          console.warn('[prerender] Failed to read existing hub.user_cosmetic_loadouts:', fetchError);
+          return { success: false, persisted: false, error: fetchError };
+        }
 
-      if (error) {
-        console.warn('[prerender] Failed to update render URLs on hub.user_cosmetic_loadouts:', error.message);
-        return { success: false, error: error.message };
+        if (!existingRow) {
+          if (loadoutPayload === null) {
+            // No saved loadout row exists yet for a first-time manifest-only render:
+            // distinguish zero-row update from persisted DB writes.
+            return { success: true, persisted: false };
+          }
+
+          // Brand-new row for a partial cosmetic save: populate defaults only on initial insert.
+          const initialLoadout: UserCosmeticLoadout = {
+            userId,
+            frameId: '',
+            backgroundId: '',
+            avatarConfig: { silhouetteId: '' },
+            critters: [],
+            landscapeConfig: {
+              landscapeId: '',
+              anchorCoordinates: { x: 0.5, y: 0.75 },
+              theme: 'day',
+            },
+            ...loadoutPayload,
+            renderUrls,
+          };
+
+          const { error: insertError } = await supabase
+            .schema('hub')
+            .from('user_cosmetic_loadouts')
+            .insert({
+              user_id: userId,
+              loadout: initialLoadout,
+              render_chip_url: renderUrls.chip,
+              render_profile_url: renderUrls.profile,
+              render_landscape_url: renderUrls.landscape,
+              updated_at: nowIso,
+            })
+            .select('user_id');
+
+          if (insertError) {
+            if (insertError.code === '23505') {
+              continue;
+            }
+            console.warn('[prerender] Failed to insert hub.user_cosmetic_loadouts:', insertError.message);
+            return { success: false, persisted: false, error: insertError.message };
+          }
+
+          return { success: true, persisted: true };
+        }
+
+        const existingLoadout =
+          existingRow.loadout && typeof existingRow.loadout === 'object' ? existingRow.loadout : {};
+
+        const nextLoadout =
+          loadoutPayload === null
+            ? {
+                ...existingLoadout,
+                userId,
+                renderUrls,
+              }
+            : {
+                ...existingLoadout,
+                ...loadoutPayload,
+                userId,
+                renderUrls,
+              };
+
+        let updateQuery = supabase
+          .schema('hub')
+          .from('user_cosmetic_loadouts')
+          .update({
+            loadout: nextLoadout,
+            render_chip_url: renderUrls.chip,
+            render_profile_url: renderUrls.profile,
+            render_landscape_url: renderUrls.landscape,
+            updated_at: nowIso,
+          })
+          .eq('user_id', userId);
+
+        if (typeof existingRow.updated_at === 'string' && existingRow.updated_at.length > 0) {
+          updateQuery = updateQuery.eq('updated_at', existingRow.updated_at);
+        }
+
+        const { data: updatedRows, error: updateError } = await updateQuery.select('user_id');
+
+        if (updateError) {
+          console.warn(
+            '[prerender] Failed to update hub.user_cosmetic_loadouts:',
+            updateError.message
+          );
+          return { success: false, persisted: false, error: updateError.message };
+        }
+
+        if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+          return { success: true, persisted: true };
+        }
       }
 
-      return { success: true };
+      return {
+        success: false,
+        persisted: false,
+        error: 'Concurrent loadout modification conflict while updating hub.user_cosmetic_loadouts',
+      };
     }
 
+    // 2. Full Studio save: atomic upsert of complete loadout + render URLs
     const fullLoadout = {
       ...loadoutPayload,
       userId,
@@ -1427,18 +1690,19 @@ export async function updateHubUserLoadout(
         render_profile_url: renderUrls.profile,
         render_landscape_url: renderUrls.landscape,
         updated_at: nowIso,
-      });
+      })
+      .select('user_id');
 
     if (error) {
       console.warn('[prerender] Failed to upsert hub.user_cosmetic_loadouts:', error.message);
-      return { success: false, error: error.message };
+      return { success: false, persisted: false, error: error.message };
     }
 
-    return { success: true };
+    return { success: true, persisted: true };
   } catch (err: unknown) {
     const msg = (err as Error).message;
     console.warn('[prerender] Supabase error during loadout sync:', msg);
-    return { success: false, error: msg };
+    return { success: false, persisted: false, error: msg };
   }
 }
 
@@ -1589,16 +1853,73 @@ export async function handlePrerenderRequest(request: Request, env?: Env): Promi
   const quality = body.quality || 90;
   const cdnBase = (env?.PUBLIC_CDN_URL || 'https://assets.sunshade.icu').replace(/\/+$/, '');
 
-  // Extract loadout config
+  // Extract caller-supplied cosmetic fields (preserving omitted fields for partial saves)
   const rawLoadout = body.loadout || {};
+  const suppliedFrameId = body.frameId !== undefined ? body.frameId : rawLoadout.frameId;
+  const suppliedBackgroundId =
+    body.backgroundId !== undefined ? body.backgroundId : rawLoadout.backgroundId;
+  const suppliedAvatarConfig =
+    body.avatarConfig !== undefined ? body.avatarConfig : rawLoadout.avatarConfig;
+  const suppliedCritters =
+    body.critters !== undefined ? body.critters : rawLoadout.critters;
+  const suppliedLandscapeConfig =
+    body.landscapeConfig !== undefined ? body.landscapeConfig : rawLoadout.landscapeConfig;
+
+  const partialLoadoutPatch: Partial<UserCosmeticLoadout> = {};
+  if (suppliedFrameId !== undefined) partialLoadoutPatch.frameId = suppliedFrameId;
+  if (suppliedBackgroundId !== undefined) partialLoadoutPatch.backgroundId = suppliedBackgroundId;
+  if (suppliedAvatarConfig !== undefined) partialLoadoutPatch.avatarConfig = suppliedAvatarConfig;
+  if (suppliedCritters !== undefined) {
+    partialLoadoutPatch.critters = suppliedCritters.slice(0, 8);
+  }
+  if (suppliedLandscapeConfig !== undefined) {
+    partialLoadoutPatch.landscapeConfig = suppliedLandscapeConfig;
+  }
+
+  const hasExplicitCosmeticChanges = Object.keys(partialLoadoutPatch).length > 0;
+  const isFullStudioSave =
+    suppliedFrameId !== undefined &&
+    suppliedBackgroundId !== undefined &&
+    suppliedAvatarConfig !== undefined &&
+    suppliedCritters !== undefined &&
+    suppliedLandscapeConfig !== undefined;
+
+  // For partial cosmetic saves (e.g. frameId-only), hydrate omitted fields from the saved
+  // loadout when Supabase is configured so renders reflect the complete character.
+  let savedExistingLoadout: Partial<UserCosmeticLoadout> | null = null;
+  if (hasExplicitCosmeticChanges && !isFullStudioSave) {
+    const cfg = getSupabaseConfig(env);
+    if (cfg) {
+      try {
+        const supabase = createClient(cfg.url, cfg.key, {
+          auth: { persistSession: false },
+        });
+        const { row } = await fetchExistingHubLoadoutRow(supabase, userId);
+        if (row?.loadout && typeof row.loadout === 'object') {
+          savedExistingLoadout = row.loadout;
+        }
+      } catch {
+        // Fallback to caller-supplied fields if prefetch fails
+      }
+    }
+  }
+
   const avatarConfig: AvatarConfig =
-    body.avatarConfig || rawLoadout.avatarConfig || { silhouetteId: '' };
-  const frameId: string = body.frameId || rawLoadout.frameId || '';
-  const backgroundId: string = body.backgroundId || rawLoadout.backgroundId || '';
+    suppliedAvatarConfig || savedExistingLoadout?.avatarConfig || { silhouetteId: '' };
+  const frameId: string =
+    suppliedFrameId !== undefined ? suppliedFrameId : (savedExistingLoadout?.frameId ?? '');
+  const backgroundId: string =
+    suppliedBackgroundId !== undefined
+      ? suppliedBackgroundId
+      : (savedExistingLoadout?.backgroundId ?? '');
   // Clamp critters to reasonable ceiling (SEC_0004)
-  const critters: CritterConfig[] = (body.critters || rawLoadout.critters || []).slice(0, 8);
-  const landscapeConfig: LandscapeConfig = body.landscapeConfig ||
-    rawLoadout.landscapeConfig || {
+  const critters: CritterConfig[] = (
+    suppliedCritters ??
+    savedExistingLoadout?.critters ??
+    []
+  ).slice(0, 8);
+  const landscapeConfig: LandscapeConfig = suppliedLandscapeConfig ||
+    savedExistingLoadout?.landscapeConfig || {
       landscapeId: '',
       anchorCoordinates: { x: 0.5, y: 0.75 },
       theme: 'day',
@@ -1637,14 +1958,36 @@ export async function handlePrerenderRequest(request: Request, env?: Env): Promi
   }
 
   const resolvedImages: Record<string, string> = {};
+  const webpBudget: WebpDecodeBudget = {
+    usedBytes: 0,
+    maxBytes: MAX_TOTAL_WEBP_DECODED_BYTES,
+  };
+  const assetIdQueue = Array.from(assetIdsToFetch);
+  const workerCount = Math.min(ASSET_FETCH_CONCURRENCY, assetIdQueue.length);
   await Promise.all(
-    Array.from(assetIdsToFetch).map(async (id) => {
-      const asset = await fetchLayerAsset(id, env, body.assetUrls);
-      if (asset) {
-        resolvedImages[id] = asset.dataUri;
+    Array.from({ length: workerCount }, async () => {
+      while (assetIdQueue.length > 0) {
+        const id = assetIdQueue.shift();
+        if (!id) break;
+        const asset = await fetchLayerAsset(id, env, body.assetUrls, webpBudget);
+        if (asset) {
+          resolvedImages[id] = asset.dataUri;
+        }
       }
     })
   );
+
+  if (webpBudget.exceeded) {
+    return new Response(
+      JSON.stringify({
+        error: 'Payload Too Large: Decoded WebP layer dimensions or total memory budget exceeded',
+      }),
+      {
+        status: 413,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      }
+    );
+  }
 
   // 4. Flatten and composite images into 3 distinct targets using WebAssembly
   // Studio saves ship both the specialized loadout config and the shared composite
@@ -1711,31 +2054,17 @@ export async function handlePrerenderRequest(request: Request, env?: Env): Promi
     version,
   };
 
-  // 6. Update hub.user_cosmetic_loadouts without erasing saved cosmetics on manifest-only renders (BUG_0002)
-  const hasExplicitLoadoutFields = Boolean(
-    body.loadout ||
-      body.avatarConfig ||
-      body.frameId !== undefined ||
-      body.backgroundId !== undefined ||
-      body.critters !== undefined ||
-      body.landscapeConfig !== undefined
-  );
-  const loadoutWritePayload: Partial<UserCosmeticLoadout> | null =
-    hasExplicitLoadoutFields && hasStudioConfig
-      ? {
-          frameId,
-          backgroundId,
-          avatarConfig,
-          critters,
-          landscapeConfig,
-        }
-      : null;
+  // 6. Update hub.user_cosmetic_loadouts preserving saved cosmetics and partial updates
+  const loadoutWritePayload: Partial<UserCosmeticLoadout> | null = hasExplicitCosmeticChanges
+    ? partialLoadoutPatch
+    : null;
 
   const syncResult = await updateHubUserLoadout(
     userId,
     renderUrls,
     loadoutWritePayload,
-    env
+    env,
+    hasExplicitCosmeticChanges && !isFullStudioSave ? { mergeExisting: true } : undefined
   );
 
   if (env?.SUPABASE_URL && !syncResult.success) {
@@ -1761,7 +2090,7 @@ export async function handlePrerenderRequest(request: Request, env?: Env): Promi
     userId,
     version,
     renderUrls,
-    persisted: syncResult.success,
+    persisted: syncResult.persisted ?? syncResult.success,
     targets: {
       chip: {
         size: chipWebp.buffer.byteLength,
