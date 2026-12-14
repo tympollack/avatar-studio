@@ -16,11 +16,12 @@ test.describe('TASK-AVATAR-E2E-TESTS: Multi-Layer Pre-Rendering Visual Regressio
     await page.goto('/');
 
     const stageContainer = page.getByLabel('Avatar canvas stage');
+    const stageCanvas = stageContainer.locator('canvas').first();
     await expect(stageContainer).toBeVisible();
-    await expect(stageContainer.locator('canvas').first()).toBeVisible();
+    await expect(stageCanvas).toBeVisible();
 
-    // Verify clean canvas stage visual baseline
-    await expect(stageContainer).toHaveScreenshot('studio-initial.png');
+    // Verify clean canvas stage visual baseline (canvas-only avoids cross-OS header font wrapping diffs)
+    await expect(stageCanvas).toHaveScreenshot('studio-initial.png');
     expect(errors).toEqual([]);
   });
 
@@ -79,11 +80,11 @@ test.describe('TASK-AVATAR-E2E-TESTS: Multi-Layer Pre-Rendering Visual Regressio
     }
 
     const stageContainer = page.getByLabel('Avatar canvas stage');
+    const stageCanvas = stageContainer.locator('canvas').first();
     // Allow images to decode and Konva layers to draw
     await page.waitForTimeout(350);
 
-    // Freeze rAF critter bobbing at deterministic offset for pixel-stable visual regression
-    await expect(stageContainer).toHaveScreenshot('studio-multilayer-composed.png', {
+    await expect(stageCanvas).toHaveScreenshot('studio-multilayer-composed.png', {
       maxDiffPixelRatio: 0.03,
     });
   });
@@ -217,14 +218,59 @@ test.describe('TASK-AVATAR-E2E-TESTS: Multi-Layer Pre-Rendering Visual Regressio
 
     const cx = box!.x + box!.width / 2;
     const cy = box!.y + box!.height / 2;
-    // Double-tap on the mobile canvas stage to engage 2x detail zoom
+
+    // 1. Tap followed by immediate touch-drag within 300ms must NOT trigger double-tap zoom
+    await page.touchscreen.tap(cx, cy);
+    await page.waitForTimeout(50);
+    await stage.evaluate((el, coords) => {
+      const target = el.querySelector('canvas') || el;
+      const makeTouch = (x: number, y: number) =>
+        new Touch({ identifier: 1, target, clientX: x, clientY: y });
+      target.dispatchEvent(
+        new TouchEvent('touchstart', {
+          bubbles: true,
+          cancelable: true,
+          touches: [makeTouch(coords.cx, coords.cy)],
+          changedTouches: [makeTouch(coords.cx, coords.cy)],
+        })
+      );
+      target.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [makeTouch(coords.cx + 30, coords.cy + 30)],
+          changedTouches: [makeTouch(coords.cx + 30, coords.cy + 30)],
+        })
+      );
+      target.dispatchEvent(
+        new TouchEvent('touchend', {
+          bubbles: true,
+          cancelable: true,
+          touches: [],
+          changedTouches: [makeTouch(coords.cx + 30, coords.cy + 30)],
+        })
+      );
+    }, { cx, cy });
+    await expect(stage).toHaveAttribute('data-zoom', '1.00');
+    const resetBtn = page.getByTestId('reset-view-button');
+    await expect(resetBtn).toBeVisible();
+
+    // 2. Double-tap while panned resets viewport back to clean 1x centered
     await page.touchscreen.tap(cx, cy);
     await page.waitForTimeout(60);
     await page.touchscreen.tap(cx, cy);
+    await expect(resetBtn).toBeHidden();
 
-    const resetBtn = page.getByTestId('reset-view-button');
+    // Wait past double-tap window, then genuine double-tap from centered view engages 2x zoom
+    await page.waitForTimeout(350);
+    await page.touchscreen.tap(cx, cy);
+    await page.waitForTimeout(60);
+    await page.touchscreen.tap(cx, cy);
+    await expect(stage).toHaveAttribute('data-zoom', '2.00');
+
     await expect(resetBtn).toBeVisible();
     await resetBtn.click();
     await expect(resetBtn).toBeHidden();
+    await expect(stage).toHaveAttribute('data-zoom', '1.00');
   });
 });

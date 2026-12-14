@@ -23,10 +23,14 @@ import {
   computeWheelZoomTransform,
   computeDoubleTapTransform,
   shouldDismissDrawerSwipe,
+  didTouchMoveBeyondTap,
+  isCompletedTap,
   ZOOM_MIN,
   ZOOM_MAX,
   MIN_PINCH_DISTANCE,
   DOUBLE_TAP_ZOOM,
+  MAX_TAP_DURATION_MS,
+  TAP_MOVE_TOLERANCE_PX,
 } from '../src/utils/gestureCalibration';
 
 describe('TASK-AVATAR-PERF-TUNING: Canvas Texture Memory Disposal & Touch Gesture Calibration', () => {
@@ -302,6 +306,25 @@ describe('TASK-AVATAR-PERF-TUNING: Canvas Texture Memory Disposal & Touch Gestur
       expect(shouldDismissDrawerSwipe(20, 0.1)).toBe(false);
       expect(shouldDismissDrawerSwipe(65, 0.2)).toBe(true);
       expect(shouldDismissDrawerSwipe(30, 0.7)).toBe(true);
+    });
+
+    it('rejects drags and long-holds as taps so tap-then-drag does not trigger double-tap zoom', () => {
+      const startPoint = { x: 180, y: 180 };
+      const validCandidate = { startTime: 1000, startPoint, moved: false };
+
+      // Genuine tap within duration and tolerance succeeds
+      expect(isCompletedTap(validCandidate, 1120, { x: 183, y: 184 })).toBe(true);
+
+      // Moving beyond TAP_MOVE_TOLERANCE_PX marks touch as a drag, not a tap
+      const draggedPoint = { x: 180 + TAP_MOVE_TOLERANCE_PX + 5, y: 180 };
+      expect(didTouchMoveBeyondTap(startPoint, draggedPoint)).toBe(true);
+      expect(isCompletedTap({ ...validCandidate, moved: true }, 1120, startPoint)).toBe(false);
+      expect(isCompletedTap(validCandidate, 1120, draggedPoint)).toBe(false);
+
+      // Long press exceeding MAX_TAP_DURATION_MS is not a tap
+      expect(isCompletedTap(validCandidate, 1000 + MAX_TAP_DURATION_MS + 10, startPoint)).toBe(
+        false
+      );
     });
   });
 });

@@ -47,11 +47,14 @@ import {
   computeDoubleTapTransform,
   computePinchTransform,
   computeWheelZoomTransform,
+  didTouchMoveBeyondTap,
   DOUBLE_TAP_DELAY_MS,
   DOUBLE_TAP_MAX_DIST_PX,
   getTouchCenter,
   getTouchDistance,
+  isCompletedTap,
   type Point2D,
+  type TapCandidate,
 } from '../../utils/gestureCalibration';
 
 // ──────────────────────────────────────────────
@@ -289,6 +292,7 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
   panRef.current = panOffset;
 
   const pinchStateRef = useRef<{ lastCenter: Point2D; lastDist: number } | null>(null);
+  const activeTapRef = useRef<TapCandidate | null>(null);
   const lastTapRef = useRef<{ time: number; point: Point2D } | null>(null);
 
   const resetViewport = useCallback(() => {
@@ -342,42 +346,41 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         lastCenter: getTouchCenter(p1, p2),
         lastDist: getTouchDistance(p1, p2),
       };
+      activeTapRef.current = null;
       lastTapRef.current = null;
       setIsPinching(true);
       return;
     }
 
     if (touches.length === 1) {
-      const now = Date.now();
       const point = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
-      const prevTap = lastTapRef.current;
-
-      if (
-        prevTap &&
-        now - prevTap.time <= DOUBLE_TAP_DELAY_MS &&
-        getTouchDistance(prevTap.point, point) <= DOUBLE_TAP_MAX_DIST_PX
-      ) {
-        e.evt.preventDefault();
-        lastTapRef.current = null;
-        const next = computeDoubleTapTransform({
-          tapPoint: point,
-          currentZoom: zoomRef.current,
-          currentPan: panRef.current,
-          canvasSize,
-        });
-        setZoom(next.zoom);
-        setPanOffset(next.pan);
-      } else {
-        lastTapRef.current = { time: now, point };
-      }
+      activeTapRef.current = {
+        startTime: Date.now(),
+        startPoint: point,
+        moved: false,
+      };
     }
-  }, [stageRef, toStageLocalPoint, canvasSize]);
+  }, [stageRef, toStageLocalPoint]);
 
   const handleTouchMove = useCallback((e: Konva.KonvaEventObject<TouchEvent>) => {
     const touches = e.evt.touches;
+    if (touches.length === 1) {
+      const candidate = activeTapRef.current;
+      if (candidate && !candidate.moved) {
+        const point = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
+        if (didTouchMoveBeyondTap(candidate.startPoint, point)) {
+          candidate.moved = true;
+          lastTapRef.current = null;
+        }
+      }
+      return;
+    }
+
     if (touches.length < 2) return;
 
     e.evt.preventDefault();
+    activeTapRef.current = null;
+    lastTapRef.current = null;
     const stage = stageRef.current;
     if (stage?.isDragging()) {
       stage.stopDrag();
@@ -418,6 +421,45 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
       pinchStateRef.current = null;
       setIsPinching(false);
     }
+
+    if (e.evt.touches.length === 0 && e.evt.changedTouches.length === 1) {
+      const candidate = activeTapRef.current;
+      activeTapRef.current = null;
+      const touch = e.evt.changedTouches[0];
+      const endPoint = toStageLocalPoint(touch.clientX, touch.clientY);
+      const now = Date.now();
+
+      if (isCompletedTap(candidate, now, endPoint)) {
+        const prevTap = lastTapRef.current;
+        if (
+          prevTap &&
+          now - prevTap.time <= DOUBLE_TAP_DELAY_MS &&
+          getTouchDistance(prevTap.point, endPoint) <= DOUBLE_TAP_MAX_DIST_PX
+        ) {
+          e.evt.preventDefault();
+          lastTapRef.current = null;
+          const next = computeDoubleTapTransform({
+            tapPoint: endPoint,
+            currentZoom: zoomRef.current,
+            currentPan: panRef.current,
+            canvasSize,
+          });
+          setZoom(next.zoom);
+          setPanOffset(next.pan);
+        } else {
+          lastTapRef.current = { time: now, point: endPoint };
+        }
+      } else {
+        lastTapRef.current = null;
+      }
+    }
+  }, [toStageLocalPoint, canvasSize]);
+
+  const handleTouchCancel = useCallback(() => {
+    activeTapRef.current = null;
+    lastTapRef.current = null;
+    pinchStateRef.current = null;
+    setIsPinching(false);
   }, []);
 
   const handleDragBound = useCallback(
@@ -460,6 +502,7 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
       ref={containerRef}
       className="relative flex h-full w-full touch-none select-none items-center justify-center bg-slate-950"
       aria-label="Avatar canvas stage"
+      data-zoom={zoom.toFixed(2)}
     >
       {isViewportModified && (
         <button
@@ -489,7 +532,7 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
       >
         {/* ── Layer 1: Background ── */}
         <Layer name="background" clearBeforeDraw={true} listening={false}>

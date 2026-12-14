@@ -29,6 +29,10 @@ export const PINCH_DEADZONE_PX = 1.5;
 export const DOUBLE_TAP_DELAY_MS = 300;
 /** Maximum spatial drift (px) between taps to register a double-tap. */
 export const DOUBLE_TAP_MAX_DIST_PX = 24;
+/** Maximum duration (ms) a single touch may stay down and still count as a tap. */
+export const MAX_TAP_DURATION_MS = 250;
+/** Maximum finger travel (px) before a touch is classified as a drag rather than a tap. */
+export const TAP_MOVE_TOLERANCE_PX = 10;
 /** Minimum downward drag distance (px) on the mobile handle to dismiss the drawer. */
 export const DRAWER_DISMISS_SWIPE_PX = 60;
 /** Minimum velocity (px/ms) for a quick downward flick to dismiss the drawer. */
@@ -203,4 +207,33 @@ export function shouldDismissDrawerSwipe(deltaY: number, velocityPxPerMs = 0): b
   if (deltaY >= DRAWER_DISMISS_SWIPE_PX) return true;
   if (deltaY >= 24 && velocityPxPerMs >= DRAWER_DISMISS_VELOCITY) return true;
   return false;
+}
+
+export interface TapCandidate {
+  startTime: number;
+  startPoint: Point2D;
+  moved: boolean;
+}
+
+/**
+ * Returns true once finger travel exceeds `TAP_MOVE_TOLERANCE_PX`, disqualifying
+ * the touch from being recognized as a tap.
+ */
+export function didTouchMoveBeyondTap(startPoint: Point2D, currentPoint: Point2D): boolean {
+  return getTouchDistance(startPoint, currentPoint) > TAP_MOVE_TOLERANCE_PX;
+}
+
+/**
+ * Recognizes a completed tap strictly on touch end (never on touch start),
+ * ensuring drags, holds, and canceled touches are never misclassified as taps.
+ */
+export function isCompletedTap(
+  candidate: TapCandidate | null,
+  endTime: number,
+  endPoint: Point2D
+): boolean {
+  if (!candidate || candidate.moved) return false;
+  if (endTime - candidate.startTime > MAX_TAP_DURATION_MS) return false;
+  if (didTouchMoveBeyondTap(candidate.startPoint, endPoint)) return false;
+  return true;
 }
