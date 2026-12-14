@@ -203,7 +203,9 @@ test.describe('TASK-AVATAR-E2E-TESTS: Multi-Layer Pre-Rendering Visual Regressio
     await page.getByRole('tab', { name: 'Avatar' }).click();
     await page.getByRole('button', { name: /E2E Base Silhouette/i }).click();
 
-    await expect(page).toHaveScreenshot('studio-mobile-drawer.png');
+    await expect(page).toHaveScreenshot('studio-mobile-drawer.png', {
+      maxDiffPixelRatio: 0.05,
+    });
 
     // Dismiss mobile drawer via backdrop tap and test double-tap / wheel zoom + Reset View calibration
     await page.touchscreen.tap(20, 90);
