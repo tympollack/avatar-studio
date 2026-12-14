@@ -6,20 +6,23 @@
  *
  * Features:
  *   - Normalised coordinate resolution via coordinateMath utilities.
- *   - Idle bob animation: sinusoidal Y oscillation driven by requestAnimationFrame
- *     (hover-perch critters bob 8px; others bob 3px for a subtle breathing effect).
+ *   - Idle bob animation: sinusoidal Y oscillation driven directly on the
+ *     Konva Group node via requestAnimationFrame (zero 60fps React re-renders)
+ *     and automatically paused when the tab is hidden.
  *   - Scale-stable — positions clamp to canvas bounds on resize.
  *   - Renders an empty <Layer> when no critters are equipped (zero fake data).
  */
 
 import type React from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { Layer, Image as KonvaImage, Group } from 'react-konva';
+import type Konva from 'konva';
 import type { CritterConfig, CosmeticItem } from '../../types/avatar';
 import type { NormalizedCoord } from '../../utils/coordinateMath';
 import { resolvePerchPixel, clampNormalized, VIRTUAL_CANVAS_SIZE } from '../../utils/coordinateMath';
-import { getCachedImage, loadImage } from '../../utils/imageCache';
+import { useCanvasImage } from '../../utils/useCanvasImage';
 import { resolveManifestAssetUrl, resolveSpriteCrop } from '../../utils/assetManifest';
+import { disposeKonvaNodeCache } from '../../utils/canvasMemory';
 
 // ──────────────────────────────────────────────
 // Constants
@@ -36,41 +39,6 @@ const BOB_AMP: Record<string, number> = {
   ground: 2,
 };
 const BOB_FREQ = 0.0015; // radians per millisecond
-
-// ──────────────────────────────────────────────
-// Image hook
-// ──────────────────────────────────────────────
-
-function useCritterImage(url: string | undefined): HTMLImageElement | null {
-  const [img, setImg] = useState<HTMLImageElement | null>(() => getCachedImage(url));
-
-  useEffect(() => {
-    if (!url) {
-      setImg(null);
-      return;
-    }
-    const cached = getCachedImage(url);
-    if (cached) {
-      setImg(cached);
-      return;
-    }
-
-    let active = true;
-    loadImage(url)
-      .then((loaded) => {
-        if (active) setImg(loaded);
-      })
-      .catch(() => {
-        if (active) setImg(null);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [url]);
-
-  return img;
-}
 
 // ──────────────────────────────────────────────
 // Single animated critter node
@@ -95,30 +63,84 @@ const AnimatedCritter: React.FC<AnimatedCritterProps> = ({
 }) => {
   const item = catalogIndex[critter.critterId];
   const assetUrl = resolveManifestAssetUrl(critter.critterId, catalogIndex);
-  const img = useCritterImage(assetUrl);
+  const img = useCanvasImage(assetUrl);
   const crop = resolveSpriteCrop(item);
-  const [bobY, setBobY] = useState(0);
+  const groupRef = useRef<Konva.Group>(null);
+  const imageRef = useRef<Konva.Image>(null);
   const rafRef = useRef<number>(0);
-
-  // Idle bob animation
-  useEffect(() => {
-    let startTime: number | null = null;
-    const amp = (BOB_AMP[critter.perchLocation] ?? 3) * scale;
-
-    const tick = (ts: number) => {
-      if (startTime === null) startTime = ts;
-      const elapsed = ts - startTime;
-      setBobY(Math.sin(elapsed * BOB_FREQ * Math.PI * 2) * amp);
-      rafRef.current = requestAnimationFrame(tick);
-    };
-    rafRef.current = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafRef.current);
-  }, [critter.perchLocation, scale]);
 
   const clamped = clampNormalized(anchorOffset);
   const pixel = resolvePerchPixel(critter.perchLocation, clamped, canvasSize);
   const critterSize = CRITTER_SIZE_FRAC * canvasSize;
   const collisionShiftX = perchCollisionOffset * (critterSize * 0.4);
+  const baseX = pixel.x - critterSize / 2 + collisionShiftX;
+  const baseY = pixel.y - critterSize / 2;
+
+  // Idle bob animation driven directly on Konva node (avoids 60fps React reconciliation)
+  useEffect(() => {
+    if (!img) return;
+
+    let startTime: number | null = null;
+    const amp = (BOB_AMP[critter.perchLocation] ?? 3) * scale;
+
+    const tick = (ts: number) => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafRef.current = 0;
+        return;
+      }
+      if (startTime === null) startTime = ts;
+      const elapsed = ts - startTime;
+      const bobY = Math.sin(elapsed * BOB_FREQ * Math.PI * 2) * amp;
+
+      const group = groupRef.current;
+      if (group) {
+        group.y(baseY + bobY);
+        group.getLayer()?.batchDraw();
+      }
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    const startLoop = () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (typeof document === 'undefined' || !document.hidden) {
+        rafRef.current = requestAnimationFrame(tick);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = 0;
+        }
+      } else {
+        startTime = null;
+        startLoop();
+      }
+    };
+
+    startLoop();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    return () => {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [img, critter.perchLocation, scale, baseY]);
+
+  useEffect(() => {
+    const imageNode = imageRef.current;
+    return () => {
+      disposeKonvaNodeCache(imageNode);
+    };
+  }, [assetUrl]);
 
   if (!img) {
     // Render nothing for unresolved assets — zero fake data / placeholders.
@@ -126,8 +148,9 @@ const AnimatedCritter: React.FC<AnimatedCritterProps> = ({
   }
 
   return (
-    <Group x={pixel.x - critterSize / 2 + collisionShiftX} y={pixel.y - critterSize / 2 + bobY}>
+    <Group ref={groupRef} x={baseX} y={baseY}>
       <KonvaImage
+        ref={imageRef}
         name={assetUrl ? `asset-image:${assetUrl}` : 'asset-image'}
         image={img}
         width={critterSize}
@@ -159,11 +182,11 @@ export const CritterAnchorLayer: React.FC<CritterAnchorLayerProps> = ({
 }) => {
   // Guard: empty layer when no critters equipped — no placeholders.
   if (critters.length === 0) {
-    return <Layer name="critter-anchors" clearBeforeDraw={true} />;
+    return <Layer name="critter-anchors" clearBeforeDraw={true} listening={false} />;
   }
 
   return (
-    <Layer name="critter-anchors" clearBeforeDraw={true}>
+    <Layer name="critter-anchors" clearBeforeDraw={true} listening={false}>
       {critters.map((critter, idx) => {
         const samePerchPrior = critters
           .slice(0, idx)

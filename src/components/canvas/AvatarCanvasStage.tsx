@@ -11,12 +11,15 @@
  *   5. Frame HUD    — glassmorphic rarity border overlay
  *
  * Canvas is 1024×1024 virtual, auto-scaled to the smallest viewport dimension
- * while maintaining 1:1 aspect ratio. Supports pinch-zoom and pan for detail
- * inspection (headwear, hand rigs). Targets ≥60 FPS asset swaps via React-Konva.
+ * while maintaining 1:1 aspect ratio. Supports calibrated pinch-zoom, two-finger pan,
+ * single-finger drag, double-tap zoom/reset, and mouse-wheel zoom for detail inspection.
  *
- * Anchor offset fix (Devin BUG_0004):
- *   The avatar layers and critter layer both receive the same anchor offset
- *   so companions remain locked to their perch sockets regardless of landscape.
+ * Texture & cache hygiene:
+ *   - Non-interactive layers disable hit-graph allocation (`listening={false}`).
+ *   - Tinted Konva caches cap `pixelRatio` at 2 and dispose offscreen backing
+ *     canvases immediately on tint/asset/size change or unmount.
+ *   - Active images are pinned via `useCanvasImage` so unused textures are
+ *     LRU-evicted and released when swapping cosmetics.
  */
 
 import type React from 'react';
@@ -24,24 +27,38 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { Stage, Layer, Image as KonvaImage, Rect, Circle, Group } from 'react-konva';
 import type Konva from 'konva';
 import { RGB as RGBFilter } from 'konva/lib/filters/RGB';
+import { RotateCcw } from 'lucide-react';
 import { useCanvasStore } from '../../store/canvasStore';
 import { CritterAnchorLayer } from './CritterAnchorLayer';
 import { clampNormalized } from '../../utils/coordinateMath';
-import { getCachedImage, loadImage } from '../../utils/imageLoader';
+import { useCanvasImage } from '../../utils/useCanvasImage';
 import {
   assembleAvatarLayers,
   resolveManifestAssetUrl,
   resolveSpriteCrop,
 } from '../../utils/assetManifest';
+import {
+  disposeKonvaNodeCache,
+  disposeKonvaStageResources,
+  getBoundedCachePixelRatio,
+} from '../../utils/canvasMemory';
+import {
+  clampPanOffset,
+  computeDoubleTapTransform,
+  computePinchTransform,
+  computeWheelZoomTransform,
+  DOUBLE_TAP_DELAY_MS,
+  DOUBLE_TAP_MAX_DIST_PX,
+  getTouchCenter,
+  getTouchDistance,
+  type Point2D,
+} from '../../utils/gestureCalibration';
 
 // ──────────────────────────────────────────────
 // Virtual canvas constants
 // ──────────────────────────────────────────────
 
 const VIRTUAL_SIZE = 1024;
-const ZOOM_MIN = 0.5;
-const ZOOM_MAX = 5.0;
-const ZOOM_STEP = 0.1;
 
 // ──────────────────────────────────────────────
 // Hex colour → Konva RGBA filter values
@@ -55,41 +72,6 @@ function hexToRgb(hex: string): { r: number; g: number; b: number } | null {
     g: parseInt(result[2], 16),
     b: parseInt(result[3], 16),
   };
-}
-
-// ──────────────────────────────────────────────
-// Image preload hook
-// ──────────────────────────────────────────────
-
-function useImage(url: string | undefined): HTMLImageElement | null {
-  const [img, setImg] = useState<HTMLImageElement | null>(() => getCachedImage(url));
-
-  useEffect(() => {
-    if (!url) {
-      setImg(null);
-      return;
-    }
-    const cached = getCachedImage(url);
-    if (cached) {
-      setImg(cached);
-      return;
-    }
-
-    let active = true;
-    loadImage(url)
-      .then((loaded) => {
-        if (active) setImg(loaded);
-      })
-      .catch(() => {
-        if (active) setImg(null);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [url]);
-
-  return img;
 }
 
 // ──────────────────────────────────────────────
@@ -194,7 +176,7 @@ const AssetImageLayer: React.FC<AssetImageLayerProps> = ({
   opacity = 1,
   crop,
 }) => {
-  const img = useImage(assetUrl);
+  const img = useCanvasImage(assetUrl);
   const nodeRef = useRef<Konva.Image>(null);
 
   // Apply/remove RGBA tint filter whenever tintColor, image, or canvas size changes.
@@ -205,21 +187,20 @@ const AssetImageLayer: React.FC<AssetImageLayerProps> = ({
     if (tintColor) {
       const rgb = hexToRgb(tintColor);
       if (rgb) {
+        disposeKonvaNodeCache(node);
         node.red(rgb.r);
         node.green(rgb.g);
         node.blue(rgb.b);
         node.filters([RGBFilter]);
-        node.clearCache();
-        node.cache();
+        node.cache({ pixelRatio: getBoundedCachePixelRatio() });
       }
     } else {
-      node.filters([]);
-      node.clearCache();
+      disposeKonvaNodeCache(node);
     }
     node.getLayer()?.batchDraw();
 
     return () => {
-      node?.clearCache();
+      disposeKonvaNodeCache(node);
     };
   }, [tintColor, img, size]);
 
@@ -286,33 +267,169 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
     return () => observer.disconnect();
   }, []);
 
+  // Dispose Konva offscreen caches and layer canvases on stage unmount
+  useEffect(() => {
+    const ref = stageRef;
+    return () => {
+      disposeKonvaStageResources(ref.current);
+    };
+  }, [stageRef]);
+
   const scale = canvasSize / VIRTUAL_SIZE;
 
   // ── Zoom + Pan state ───────────────────────
   const [zoom, setZoom] = useState(1);
-  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [panOffset, setPanOffset] = useState<Point2D>({ x: 0, y: 0 });
+  const [isPinching, setIsPinching] = useState(false);
+
+  // Refs for gesture tracking without forcing per-pixel re-renders on stationary/start events
+  const zoomRef = useRef(zoom);
+  const panRef = useRef(panOffset);
+  zoomRef.current = zoom;
+  panRef.current = panOffset;
+
+  const pinchStateRef = useRef<{ lastCenter: Point2D; lastDist: number } | null>(null);
+  const lastTapRef = useRef<{ time: number; point: Point2D } | null>(null);
+
+  const resetViewport = useCallback(() => {
+    setZoom(1);
+    setPanOffset({ x: 0, y: 0 });
+  }, []);
+
+  const toStageLocalPoint = useCallback((clientX: number, clientY: number): Point2D => {
+    const stageEl = stageRef.current?.container();
+    const rect = stageEl?.getBoundingClientRect() ?? containerRef.current?.getBoundingClientRect();
+    if (!rect) return { x: clientX, y: clientY };
+    return {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
+    };
+  }, [stageRef]);
 
   const handleWheel = useCallback((e: Konva.KonvaEventObject<WheelEvent>) => {
     e.evt.preventDefault();
     const stage = stageRef.current;
     if (!stage) return;
 
-    const oldZoom = stage.scaleX();
     const pointer = stage.getPointerPosition();
     if (!pointer) return;
 
-    const direction = e.evt.deltaY < 0 ? 1 : -1;
-    const newZoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, oldZoom + direction * ZOOM_STEP));
-    const mousePointTo = {
-      x: (pointer.x - stage.x()) / oldZoom,
-      y: (pointer.y - stage.y()) / oldZoom,
-    };
-    setZoom(newZoom);
-    setPanOffset({
-      x: pointer.x - mousePointTo.x * newZoom,
-      y: pointer.y - mousePointTo.y * newZoom,
+    const next = computeWheelZoomTransform({
+      pointer,
+      deltaY: e.evt.deltaY,
+      currentZoom: stage.scaleX(),
+      currentPan: { x: stage.x(), y: stage.y() },
+      canvasSize,
     });
-  }, [stageRef]);
+    setZoom(next.zoom);
+    setPanOffset(next.pan);
+  }, [stageRef, canvasSize]);
+
+  const handleTouchStart = useCallback((e: Konva.KonvaEventObject<TouchEvent>) => {
+    const touches = e.evt.touches;
+    if (touches.length >= 2) {
+      e.evt.preventDefault();
+      const stage = stageRef.current;
+      if (stage?.isDragging()) {
+        stage.stopDrag();
+      }
+      const p1 = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
+      const p2 = toStageLocalPoint(touches[1].clientX, touches[1].clientY);
+      pinchStateRef.current = {
+        lastCenter: getTouchCenter(p1, p2),
+        lastDist: getTouchDistance(p1, p2),
+      };
+      lastTapRef.current = null;
+      setIsPinching(true);
+      return;
+    }
+
+    if (touches.length === 1) {
+      const now = Date.now();
+      const point = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
+      const prevTap = lastTapRef.current;
+
+      if (
+        prevTap &&
+        now - prevTap.time <= DOUBLE_TAP_DELAY_MS &&
+        getTouchDistance(prevTap.point, point) <= DOUBLE_TAP_MAX_DIST_PX
+      ) {
+        e.evt.preventDefault();
+        lastTapRef.current = null;
+        const next = computeDoubleTapTransform({
+          tapPoint: point,
+          currentZoom: zoomRef.current,
+          currentPan: panRef.current,
+          canvasSize,
+        });
+        setZoom(next.zoom);
+        setPanOffset(next.pan);
+      } else {
+        lastTapRef.current = { time: now, point };
+      }
+    }
+  }, [stageRef, toStageLocalPoint, canvasSize]);
+
+  const handleTouchMove = useCallback((e: Konva.KonvaEventObject<TouchEvent>) => {
+    const touches = e.evt.touches;
+    if (touches.length < 2) return;
+
+    e.evt.preventDefault();
+    const stage = stageRef.current;
+    if (stage?.isDragging()) {
+      stage.stopDrag();
+    }
+
+    const p1 = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
+    const p2 = toStageLocalPoint(touches[1].clientX, touches[1].clientY);
+    const nextCenter = getTouchCenter(p1, p2);
+    const nextDist = getTouchDistance(p1, p2);
+
+    const prev = pinchStateRef.current;
+    if (!prev) {
+      pinchStateRef.current = { lastCenter: nextCenter, lastDist: nextDist };
+      return;
+    }
+
+    const next = computePinchTransform({
+      prevCenter: prev.lastCenter,
+      prevDist: prev.lastDist,
+      nextCenter,
+      nextDist,
+      currentZoom: zoomRef.current,
+      currentPan: panRef.current,
+      canvasSize,
+    });
+
+    if (next) {
+      zoomRef.current = next.zoom;
+      panRef.current = next.pan;
+      setZoom(next.zoom);
+      setPanOffset(next.pan);
+      pinchStateRef.current = { lastCenter: nextCenter, lastDist: nextDist };
+    }
+  }, [stageRef, toStageLocalPoint, canvasSize]);
+
+  const handleTouchEnd = useCallback((e: Konva.KonvaEventObject<TouchEvent>) => {
+    if (e.evt.touches.length < 2) {
+      pinchStateRef.current = null;
+      setIsPinching(false);
+    }
+  }, []);
+
+  const handleDragBound = useCallback(
+    (pos: Point2D): Point2D => clampPanOffset(pos, canvasSize, zoomRef.current),
+    [canvasSize]
+  );
+
+  const handleDragEnd = useCallback((e: Konva.KonvaEventObject<DragEvent>) => {
+    if (e.target !== stageRef.current) return;
+    const clamped = clampPanOffset({ x: e.target.x(), y: e.target.y() }, canvasSize, zoomRef.current);
+    setPanOffset(clamped);
+  }, [stageRef, canvasSize]);
+
+  const isViewportModified =
+    Math.abs(zoom - 1) > 0.01 || Math.abs(panOffset.x) > 1 || Math.abs(panOffset.y) > 1;
 
   // ── Asset URL resolution & multi-layer assembly ──
   const bgItem = catalogIndex[backgroundId];
@@ -338,9 +455,22 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
   return (
     <div
       ref={containerRef}
-      className="relative flex h-full w-full items-center justify-center bg-slate-950"
+      className="relative flex h-full w-full touch-none select-none items-center justify-center bg-slate-950"
       aria-label="Avatar canvas stage"
     >
+      {isViewportModified && (
+        <button
+          type="button"
+          data-testid="reset-view-button"
+          aria-label="Reset canvas view"
+          onClick={resetViewport}
+          className="absolute bottom-3 right-3 z-20 flex items-center gap-1.5 rounded-full border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg backdrop-blur hover:bg-slate-800 hover:text-white transition-colors"
+        >
+          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Reset View</span>
+        </button>
+      )}
+
       <Stage
         ref={stageRef as unknown as React.RefObject<Konva.Stage>}
         width={canvasSize}
@@ -349,11 +479,17 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         scaleY={zoom}
         x={panOffset.x}
         y={panOffset.y}
-        draggable
+        draggable={!isPinching}
+        dragBoundFunc={handleDragBound}
+        onDragEnd={handleDragEnd}
         onWheel={handleWheel}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
       >
         {/* ── Layer 1: Background ── */}
-        <Layer name="background" clearBeforeDraw={true}>
+        <Layer name="background" clearBeforeDraw={true} listening={false}>
           <AssetImageLayer
             assetUrl={bgUrl}
             fallbackType="background"
@@ -364,7 +500,7 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         </Layer>
 
         {/* ── Layer 2: Landscape / Isometric Terrain ── */}
-        <Layer name="landscape" clearBeforeDraw={true}>
+        <Layer name="landscape" clearBeforeDraw={true} listening={false}>
           <AssetImageLayer
             assetUrl={landscapeUrl}
             fallbackType="landscape"
@@ -374,7 +510,7 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         </Layer>
 
         {/* ── Layer 3: Ordered Modular Avatar (@digitalcanopy/assets Assembler) ── */}
-        <Layer name="avatar" clearBeforeDraw={true}>
+        <Layer name="avatar" clearBeforeDraw={true} listening={false}>
           <Group x={anchorOffsetPx.x} y={anchorOffsetPx.y}>
             {assembledAvatarLayers.map((layer) => (
               <AssetImageLayer
@@ -399,7 +535,7 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         />
 
         {/* ── Layer 5: Glassmorphic Frame HUD overlay ── */}
-        <Layer name="frame-hud" clearBeforeDraw={true}>
+        <Layer name="frame-hud" clearBeforeDraw={true} listening={false}>
           <AssetImageLayer
             assetUrl={frameUrl}
             fallbackType="frame"

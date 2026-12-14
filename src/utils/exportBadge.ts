@@ -9,6 +9,7 @@
  */
 
 import type Konva from 'konva';
+import { disposeCanvasElement } from './canvasMemory';
 
 export interface BadgeExportOptions {
   mimeType?: 'image/webp' | 'image/png';
@@ -104,7 +105,11 @@ export function safeCanvasToDataURL(
         error.message
       );
       const fallback = createSanitizedFallbackCanvas(canvas.width, canvas.height);
-      return fallback.toDataURL(mimeType, quality);
+      try {
+        return fallback.toDataURL(mimeType, quality);
+      } finally {
+        disposeCanvasElement(fallback);
+      }
     }
     throw err;
   }
@@ -130,7 +135,11 @@ export function safeCanvasToBlob(
             console.warn('[exportBadge] canvas.toBlob returned null, generating fallback blob');
             const fallback = createSanitizedFallbackCanvas(canvas.width, canvas.height);
             fallback.toBlob(
-              (fb) => (fb ? resolve(fb) : reject(new Error('Failed to generate fallback blob'))),
+              (fb) => {
+                disposeCanvasElement(fallback);
+                if (fb) resolve(fb);
+                else reject(new Error('Failed to generate fallback blob'));
+              },
               mimeType,
               quality
             );
@@ -156,6 +165,7 @@ export function safeCanvasToBlob(
         const fallback = createSanitizedFallbackCanvas(canvas.width, canvas.height);
         fallback.toBlob(
           (fallbackBlob) => {
+            disposeCanvasElement(fallback);
             if (fallbackBlob) resolve(fallbackBlob);
             else reject(new Error('Failed to generate sanitized fallback blob'));
           },
@@ -350,20 +360,26 @@ export async function exportAvatarBadges(
   const canvas128 = resampleCanvas(nativeCanvas, 128, allowFallback);
   const canvas512 = resampleCanvas(nativeCanvas, 512, allowFallback);
 
-  const dataUrl128 = safeCanvasToDataURL(canvas128, mimeType, quality, allowFallback);
-  const dataUrl512 = safeCanvasToDataURL(canvas512, mimeType, quality, allowFallback);
+  try {
+    const dataUrl128 = safeCanvasToDataURL(canvas128, mimeType, quality, allowFallback);
+    const dataUrl512 = safeCanvasToDataURL(canvas512, mimeType, quality, allowFallback);
 
-  const [blob128, blob512] = await Promise.all([
-    safeCanvasToBlob(canvas128, mimeType, quality, allowFallback),
-    safeCanvasToBlob(canvas512, mimeType, quality, allowFallback),
-  ]);
+    const [blob128, blob512] = await Promise.all([
+      safeCanvasToBlob(canvas128, mimeType, quality, allowFallback),
+      safeCanvasToBlob(canvas512, mimeType, quality, allowFallback),
+    ]);
 
-  return {
-    dataUrl128,
-    dataUrl512,
-    blob128,
-    blob512,
-  };
+    return {
+      dataUrl128,
+      dataUrl512,
+      blob128,
+      blob512,
+    };
+  } finally {
+    disposeCanvasElement(canvas128);
+    disposeCanvasElement(canvas512);
+    disposeCanvasElement(nativeCanvas);
+  }
 }
 
 /**
