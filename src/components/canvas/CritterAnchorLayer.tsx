@@ -77,8 +77,23 @@ const AnimatedCritter: React.FC<AnimatedCritterProps> = ({
   const baseY = pixel.y - critterSize / 2;
 
   // Idle bob animation driven directly on Konva node (avoids 60fps React reconciliation)
+  // Respects prefers-reduced-motion for accessibility and deterministic visual regression.
   useEffect(() => {
     if (!img) return;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (prefersReducedMotion) {
+      const group = groupRef.current;
+      if (group) {
+        group.y(baseY);
+        group.getLayer()?.batchDraw();
+      }
+      return;
+    }
 
     let startTime: number | null = null;
     const amp = (BOB_AMP[critter.perchLocation] ?? 3) * scale;

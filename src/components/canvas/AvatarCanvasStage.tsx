@@ -311,8 +311,11 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
     const stage = stageRef.current;
     if (!stage) return;
 
-    const pointer = stage.getPointerPosition();
-    if (!pointer) return;
+    const pointer =
+      stage.getPointerPosition() ??
+      (Number.isFinite(e.evt.clientX) && Number.isFinite(e.evt.clientY)
+        ? toStageLocalPoint(e.evt.clientX, e.evt.clientY)
+        : { x: canvasSize / 2, y: canvasSize / 2 });
 
     const next = computeWheelZoomTransform({
       pointer,
@@ -323,7 +326,7 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
     });
     setZoom(next.zoom);
     setPanOffset(next.pan);
-  }, [stageRef, canvasSize]);
+  }, [stageRef, toStageLocalPoint, canvasSize]);
 
   const handleTouchStart = useCallback((e: Konva.KonvaEventObject<TouchEvent>) => {
     const touches = e.evt.touches;
