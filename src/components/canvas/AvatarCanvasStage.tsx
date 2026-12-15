@@ -45,6 +45,7 @@ import {
 import {
   clampPanOffset,
   computeDoubleTapTransform,
+  computePanStep,
   computePinchTransform,
   computeWheelZoomTransform,
   didTouchMoveBeyondTap,
@@ -284,21 +285,30 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
   const [zoom, setZoom] = useState(1);
   const [panOffset, setPanOffset] = useState<Point2D>({ x: 0, y: 0 });
   const [isPinching, setIsPinching] = useState(false);
+  const [isPostPinchPanning, setIsPostPinchPanning] = useState(false);
 
   // Refs for gesture tracking without forcing per-pixel re-renders on stationary/start events
   const zoomRef = useRef(zoom);
   const panRef = useRef(panOffset);
-  zoomRef.current = zoom;
-  panRef.current = panOffset;
 
   const pinchStateRef = useRef<{ lastCenter: Point2D; lastDist: number } | null>(null);
+  const postPinchPanRef = useRef<{ touchId: number; lastPoint: Point2D } | null>(null);
   const activeTapRef = useRef<TapCandidate | null>(null);
   const lastTapRef = useRef<{ time: number; point: Point2D } | null>(null);
 
   const resetViewport = useCallback(() => {
+    pinchStateRef.current = null;
+    postPinchPanRef.current = null;
+    activeTapRef.current = null;
+    lastTapRef.current = null;
+    zoomRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
+    stageRef.current?.draggable(true);
+    setIsPinching(false);
+    setIsPostPinchPanning(false);
     setZoom(1);
     setPanOffset({ x: 0, y: 0 });
-  }, []);
+  }, [stageRef]);
 
   const toStageLocalPoint = useCallback((clientX: number, clientY: number): Point2D => {
     const stageEl = stageRef.current?.container();
@@ -328,6 +338,8 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
       currentPan: { x: stage.x(), y: stage.y() },
       canvasSize,
     });
+    zoomRef.current = next.zoom;
+    panRef.current = next.pan;
     setZoom(next.zoom);
     setPanOffset(next.pan);
   }, [stageRef, toStageLocalPoint, canvasSize]);
@@ -337,8 +349,11 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
     if (touches.length >= 2) {
       e.evt.preventDefault();
       const stage = stageRef.current;
-      if (stage?.isDragging()) {
-        stage.stopDrag();
+      if (stage) {
+        stage.draggable(false);
+        if (stage.isDragging()) {
+          stage.stopDrag();
+        }
       }
       const p1 = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
       const p2 = toStageLocalPoint(touches[1].clientX, touches[1].clientY);
@@ -346,13 +361,18 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         lastCenter: getTouchCenter(p1, p2),
         lastDist: getTouchDistance(p1, p2),
       };
+      postPinchPanRef.current = null;
       activeTapRef.current = null;
       lastTapRef.current = null;
+      setIsPostPinchPanning(false);
       setIsPinching(true);
       return;
     }
 
     if (touches.length === 1) {
+      postPinchPanRef.current = null;
+      setIsPostPinchPanning(false);
+      stageRef.current?.draggable(true);
       const point = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
       activeTapRef.current = {
         startTime: Date.now(),
@@ -365,6 +385,28 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
   const handleTouchMove = useCallback((e: Konva.KonvaEventObject<TouchEvent>) => {
     const touches = e.evt.touches;
     if (touches.length === 1) {
+      const postPinchPan = postPinchPanRef.current;
+      if (postPinchPan) {
+        e.evt.preventDefault();
+        const touch =
+          Array.from(touches).find((t) => t.identifier === postPinchPan.touchId) ?? touches[0];
+        const point = toStageLocalPoint(touch.clientX, touch.clientY);
+        const nextPan = computePanStep({
+          prevPoint: postPinchPan.lastPoint,
+          nextPoint: point,
+          currentPan: panRef.current,
+          currentZoom: zoomRef.current,
+          canvasSize,
+        });
+        panRef.current = nextPan;
+        setPanOffset(nextPan);
+        postPinchPanRef.current = {
+          touchId: touch.identifier,
+          lastPoint: point,
+        };
+        return;
+      }
+
       const candidate = activeTapRef.current;
       if (candidate && !candidate.moved) {
         const point = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
@@ -379,11 +421,16 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
     if (touches.length < 2) return;
 
     e.evt.preventDefault();
+    postPinchPanRef.current = null;
+    setIsPostPinchPanning(false);
     activeTapRef.current = null;
     lastTapRef.current = null;
     const stage = stageRef.current;
-    if (stage?.isDragging()) {
-      stage.stopDrag();
+    if (stage) {
+      stage.draggable(false);
+      if (stage.isDragging()) {
+        stage.stopDrag();
+      }
     }
 
     const p1 = toStageLocalPoint(touches[0].clientX, touches[0].clientY);
@@ -417,59 +464,98 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
   }, [stageRef, toStageLocalPoint, canvasSize]);
 
   const handleTouchEnd = useCallback((e: Konva.KonvaEventObject<TouchEvent>) => {
+    const wasPinching = pinchStateRef.current !== null;
+    if (e.evt.touches.length === 1 && wasPinching) {
+      // Seed one-finger pan from the surviving contact when lifting one finger off a pinch
+      pinchStateRef.current = null;
+      setIsPinching(false);
+      activeTapRef.current = null;
+      lastTapRef.current = null;
+      const remainingTouch = e.evt.touches[0];
+      postPinchPanRef.current = {
+        touchId: remainingTouch.identifier,
+        lastPoint: toStageLocalPoint(remainingTouch.clientX, remainingTouch.clientY),
+      };
+      setIsPostPinchPanning(true);
+      return;
+    }
+
     if (e.evt.touches.length < 2) {
       pinchStateRef.current = null;
       setIsPinching(false);
     }
 
-    if (e.evt.touches.length === 0 && e.evt.changedTouches.length === 1) {
-      const candidate = activeTapRef.current;
-      activeTapRef.current = null;
-      const touch = e.evt.changedTouches[0];
-      const endPoint = toStageLocalPoint(touch.clientX, touch.clientY);
-      const now = Date.now();
-
-      if (isCompletedTap(candidate, now, endPoint)) {
-        const prevTap = lastTapRef.current;
-        if (
-          prevTap &&
-          now - prevTap.time <= DOUBLE_TAP_DELAY_MS &&
-          getTouchDistance(prevTap.point, endPoint) <= DOUBLE_TAP_MAX_DIST_PX
-        ) {
-          e.evt.preventDefault();
-          lastTapRef.current = null;
-          const next = computeDoubleTapTransform({
-            tapPoint: endPoint,
-            currentZoom: zoomRef.current,
-            currentPan: panRef.current,
-            canvasSize,
-          });
-          setZoom(next.zoom);
-          setPanOffset(next.pan);
-        } else {
-          lastTapRef.current = { time: now, point: endPoint };
-        }
-      } else {
+    if (e.evt.touches.length === 0) {
+      if (postPinchPanRef.current) {
+        postPinchPanRef.current = null;
+        setIsPostPinchPanning(false);
+        stageRef.current?.draggable(true);
+        activeTapRef.current = null;
         lastTapRef.current = null;
+        return;
+      }
+
+      if (e.evt.changedTouches.length === 1) {
+        const candidate = activeTapRef.current;
+        activeTapRef.current = null;
+        const touch = e.evt.changedTouches[0];
+        const endPoint = toStageLocalPoint(touch.clientX, touch.clientY);
+        const now = Date.now();
+
+        if (isCompletedTap(candidate, now, endPoint)) {
+          const prevTap = lastTapRef.current;
+          if (
+            prevTap &&
+            now - prevTap.time <= DOUBLE_TAP_DELAY_MS &&
+            getTouchDistance(prevTap.point, endPoint) <= DOUBLE_TAP_MAX_DIST_PX
+          ) {
+            e.evt.preventDefault();
+            lastTapRef.current = null;
+            const next = computeDoubleTapTransform({
+              tapPoint: endPoint,
+              currentZoom: zoomRef.current,
+              currentPan: panRef.current,
+              canvasSize,
+            });
+            zoomRef.current = next.zoom;
+            panRef.current = next.pan;
+            setZoom(next.zoom);
+            setPanOffset(next.pan);
+          } else {
+            lastTapRef.current = { time: now, point: endPoint };
+          }
+        } else {
+          lastTapRef.current = null;
+        }
       }
     }
-  }, [toStageLocalPoint, canvasSize]);
+  }, [stageRef, toStageLocalPoint, canvasSize]);
 
   const handleTouchCancel = useCallback(() => {
     activeTapRef.current = null;
     lastTapRef.current = null;
     pinchStateRef.current = null;
+    postPinchPanRef.current = null;
+    stageRef.current?.draggable(true);
     setIsPinching(false);
-  }, []);
+    setIsPostPinchPanning(false);
+  }, [stageRef]);
 
   const handleDragBound = useCallback(
     (pos: Point2D): Point2D => clampPanOffset(pos, canvasSize, zoomRef.current),
     [canvasSize]
   );
 
+  const handleDragStart = useCallback(() => {
+    activeTapRef.current = null;
+    lastTapRef.current = null;
+  }, []);
+
   const handleDragEnd = useCallback((e: Konva.KonvaEventObject<DragEvent>) => {
     if (e.target !== stageRef.current) return;
+    if (pinchStateRef.current !== null || postPinchPanRef.current !== null) return;
     const clamped = clampPanOffset({ x: e.target.x(), y: e.target.y() }, canvasSize, zoomRef.current);
+    panRef.current = clamped;
     setPanOffset(clamped);
   }, [stageRef, canvasSize]);
 
@@ -503,6 +589,8 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
       className="relative flex h-full w-full touch-none select-none items-center justify-center bg-slate-950"
       aria-label="Avatar canvas stage"
       data-zoom={zoom.toFixed(2)}
+      data-pan-x={Math.round(panOffset.x)}
+      data-pan-y={Math.round(panOffset.y)}
     >
       {isViewportModified && (
         <button
@@ -525,8 +613,9 @@ export const AvatarCanvasStage: React.FC<AvatarCanvasStageProps> = ({
         scaleY={zoom}
         x={panOffset.x}
         y={panOffset.y}
-        draggable={!isPinching}
+        draggable={!isPinching && !isPostPinchPanning}
         dragBoundFunc={handleDragBound}
+        onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
         onWheel={handleWheel}
         onTouchStart={handleTouchStart}

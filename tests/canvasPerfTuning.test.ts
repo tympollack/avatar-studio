@@ -22,6 +22,7 @@ import {
   computePinchTransform,
   computeWheelZoomTransform,
   computeDoubleTapTransform,
+  computePanStep,
   shouldDismissDrawerSwipe,
   didTouchMoveBeyondTap,
   isCompletedTap,
@@ -325,6 +326,27 @@ describe('TASK-AVATAR-PERF-TUNING: Canvas Texture Memory Disposal & Touch Gestur
       expect(isCompletedTap(validCandidate, 1000 + MAX_TAP_DURATION_MS + 10, startPoint)).toBe(
         false
       );
+    });
+
+    it('computes clamped one-finger pan steps for post-pinch continuation', () => {
+      const panned = computePanStep({
+        prevPoint: { x: 150, y: 150 },
+        nextPoint: { x: 210, y: 185 },
+        currentPan: { x: -100, y: -80 },
+        currentZoom: 2,
+        canvasSize: 512,
+      });
+      expect(panned).toEqual({ x: -40, y: -45 });
+
+      const clamped = computePanStep({
+        prevPoint: { x: 0, y: 0 },
+        nextPoint: { x: 5000, y: -5000 },
+        currentPan: { x: 0, y: 0 },
+        currentZoom: 2,
+        canvasSize: 512,
+      });
+      expect(clamped.x).toBeLessThan(512);
+      expect(clamped.y).toBeGreaterThan(-1024);
     });
   });
 });
