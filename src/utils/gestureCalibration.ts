@@ -200,6 +200,27 @@ export function computeDoubleTapTransform(input: DoubleTapInput): ViewportTransf
   };
 }
 
+export interface PanStepInput {
+  prevPoint: Point2D;
+  nextPoint: Point2D;
+  currentPan: Point2D;
+  currentZoom: number;
+  canvasSize: number;
+}
+
+/**
+ * Applies a single-finger pan delta from `prevPoint` to `nextPoint`,
+ * clamped to calibrated stage bounds.
+ */
+export function computePanStep(input: PanStepInput): Point2D {
+  const { prevPoint, nextPoint, currentPan, currentZoom, canvasSize } = input;
+  const rawPan = {
+    x: currentPan.x + (nextPoint.x - prevPoint.x),
+    y: currentPan.y + (nextPoint.y - prevPoint.y),
+  };
+  return clampPanOffset(rawPan, canvasSize, currentZoom);
+}
+
 /**
  * Evaluates whether a downward touch swipe on the mobile drawer handle should dismiss the drawer.
  */

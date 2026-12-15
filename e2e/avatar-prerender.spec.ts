@@ -219,7 +219,8 @@ test.describe('TASK-AVATAR-E2E-TESTS: Multi-Layer Pre-Rendering Visual Regressio
     const cx = box!.x + box!.width / 2;
     const cy = box!.y + box!.height / 2;
 
-    // 1. Tap followed by immediate touch-drag within 300ms must NOT trigger double-tap zoom
+    // 1. Short pan (6px > Konva 3px drag threshold, < 10px tap tolerance) within 300ms of a tap
+    //    must pan at 1x instead of triggering double-tap 2x zoom
     await page.touchscreen.tap(cx, cy);
     await page.waitForTimeout(50);
     await stage.evaluate((el, coords) => {
@@ -238,8 +239,8 @@ test.describe('TASK-AVATAR-E2E-TESTS: Multi-Layer Pre-Rendering Visual Regressio
         new TouchEvent('touchmove', {
           bubbles: true,
           cancelable: true,
-          touches: [makeTouch(coords.cx + 30, coords.cy + 30)],
-          changedTouches: [makeTouch(coords.cx + 30, coords.cy + 30)],
+          touches: [makeTouch(coords.cx + 6, coords.cy)],
+          changedTouches: [makeTouch(coords.cx + 6, coords.cy)],
         })
       );
       target.dispatchEvent(
@@ -247,21 +248,87 @@ test.describe('TASK-AVATAR-E2E-TESTS: Multi-Layer Pre-Rendering Visual Regressio
           bubbles: true,
           cancelable: true,
           touches: [],
-          changedTouches: [makeTouch(coords.cx + 30, coords.cy + 30)],
+          changedTouches: [makeTouch(coords.cx + 6, coords.cy)],
         })
       );
     }, { cx, cy });
     await expect(stage).toHaveAttribute('data-zoom', '1.00');
+    await expect(stage).toHaveAttribute('data-pan-x', '6');
     const resetBtn = page.getByTestId('reset-view-button');
     await expect(resetBtn).toBeVisible();
 
-    // 2. Double-tap while panned resets viewport back to clean 1x centered
+    // 2. Reset via Reset View button, then test 2-finger pinch -> 1-finger surviving pan
+    await resetBtn.click();
+    await expect(resetBtn).toBeHidden();
+    await expect(stage).toHaveAttribute('data-zoom', '1.00');
+
+    await stage.evaluate((el, coords) => {
+      const target = el.querySelector('canvas') || el;
+      const makeTouch = (id: number, x: number, y: number) =>
+        new Touch({ identifier: id, target, clientX: x, clientY: y });
+      const t1Start = makeTouch(10, coords.cx - 40, coords.cy);
+      const t2Start = makeTouch(11, coords.cx + 40, coords.cy);
+      target.dispatchEvent(
+        new TouchEvent('touchstart', {
+          bubbles: true,
+          cancelable: true,
+          touches: [t1Start, t2Start],
+          changedTouches: [t1Start, t2Start],
+        })
+      );
+      const t1Move = makeTouch(10, coords.cx - 80, coords.cy);
+      const t2Move = makeTouch(11, coords.cx + 80, coords.cy);
+      target.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [t1Move, t2Move],
+          changedTouches: [t1Move, t2Move],
+        })
+      );
+      // Lift finger 10, leaving finger 11 on screen (2-to-1 transition)
+      target.dispatchEvent(
+        new TouchEvent('touchend', {
+          bubbles: true,
+          cancelable: true,
+          touches: [t2Move],
+          changedTouches: [t1Move],
+        })
+      );
+      // Slide surviving finger 11 by (+40, +30) without lifting
+      const t2Slide = makeTouch(11, coords.cx + 120, coords.cy + 30);
+      target.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [t2Slide],
+          changedTouches: [t2Slide],
+        })
+      );
+      // Lift surviving finger 11
+      target.dispatchEvent(
+        new TouchEvent('touchend', {
+          bubbles: true,
+          cancelable: true,
+          touches: [],
+          changedTouches: [t2Slide],
+        })
+      );
+    }, { cx, cy });
+
+    await expect(stage).toHaveAttribute('data-zoom', '2.00');
+    // At 2x around (195, 195), pinch pan is (-195, -195), plus surviving pan (+40, +30) => (-155, -165)
+    await expect(stage).toHaveAttribute('data-pan-x', '-155');
+    await expect(stage).toHaveAttribute('data-pan-y', '-165');
+
+    // 3. Double-tap while zoomed/panned resets cleanly back to 1x centered
     await page.touchscreen.tap(cx, cy);
     await page.waitForTimeout(60);
     await page.touchscreen.tap(cx, cy);
+    await expect(stage).toHaveAttribute('data-zoom', '1.00');
     await expect(resetBtn).toBeHidden();
 
-    // Wait past double-tap window, then genuine double-tap from centered view engages 2x zoom
+    // 4. Genuine double-tap from centered view engages 2x zoom and Reset View resets cleanly
     await page.waitForTimeout(350);
     await page.touchscreen.tap(cx, cy);
     await page.waitForTimeout(60);
