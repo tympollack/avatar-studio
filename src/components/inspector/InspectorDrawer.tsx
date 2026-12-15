@@ -19,8 +19,9 @@
  */
 
 import type React from 'react';
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { clsx } from 'clsx';
+import { shouldDismissDrawerSwipe } from '../../utils/gestureCalibration';
 import { useCanvasStore } from '../../store/canvasStore';
 import { INSPECTOR_TABS, useInspectorTabs } from './useInspectorTabs';
 import type { InspectorTab } from './useInspectorTabs';
@@ -239,6 +240,31 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const { activeTab, setActiveTab } = useInspectorTabs();
   const [avatarSubcategory, setAvatarSubcategory] = useState<AvatarSubcategory>('All');
   const [isSaving, setIsSaving] = useState(false);
+  const handleTouchStartRef = useRef<{ y: number; time: number } | null>(null);
+
+  const handleDrawerHandleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    handleTouchStartRef.current = {
+      y: e.touches[0].clientY,
+      time: Date.now(),
+    };
+  }, []);
+
+  const handleDrawerHandleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const start = handleTouchStartRef.current;
+      handleTouchStartRef.current = null;
+      if (!start || !onMobileClose) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+      const deltaY = touch.clientY - start.y;
+      const elapsed = Math.max(Date.now() - start.time, 1);
+      if (shouldDismissDrawerSwipe(deltaY, deltaY / elapsed)) {
+        onMobileClose();
+      }
+    },
+    [onMobileClose]
+  );
 
   // ── Catalog filtering ─────────────────────
   const layerTypes = TAB_LAYER_TYPES[activeTab];
@@ -410,7 +436,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         )}
       >
         {/* Mobile drag handle */}
-        <div className="flex justify-center py-2 md:hidden" aria-hidden="true">
+        <div
+          className="flex touch-none justify-center py-2.5 md:hidden"
+          onTouchStart={handleDrawerHandleTouchStart}
+          onTouchEnd={handleDrawerHandleTouchEnd}
+          aria-hidden="true"
+        >
           <div className="h-1 w-10 rounded-full bg-slate-600" />
         </div>
 

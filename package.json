@@ -20,12 +20,14 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --passWithNoTests",
+    "test:e2e": "playwright test",
+    "test:e2e:update": "playwright test --update-snapshots",
     "deploy:staging": "wrangler pages deploy dist --project-name=avatar-studio --branch=staging",
     "deploy:production": "wrangler pages deploy dist --project-name=avatar-studio --branch=main"
   },
   "dependencies": {
     "@digitalcanopy/assets": "^1.1.0",
-    "@digitalcanopy/ui": "^0.1.2",
+    "@digitalcanopy/ui": "^0.4.1",
     "@jsquash/webp": "^1.5.0",
     "@resvg/resvg-wasm": "^2.6.2",
     "@supabase/supabase-js": "^2.117.2",
@@ -40,6 +42,7 @@
   },
   "devDependencies": {
     "@jest/globals": "^29.7.0",
+    "@playwright/test": "^1.65.1",
     "@types/node": "^22.7.0",
     "@types/react": "^18.3.31",
     "@types/react-dom": "^18.3.7",

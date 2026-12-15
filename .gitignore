@@ -3,3 +3,7 @@ dist/
 *.tsbuildinfo
 .env
 .env.local
+playwright-report/
+test-results/
+blob-report/
+debug.log
