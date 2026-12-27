@@ -2,7 +2,7 @@
   "name": "@digitalcanopy/avatar-studio",
   "version": "0.2.0",
   "private": true,
-  "description": "SunShade Avatar Studio — standalone PWA for avatar and habitat customization",
+  "description": "SunShade Avatar Studio \u00e2\u20ac\u201d standalone PWA for avatar and habitat customization",
   "type": "module",
   "main": "./dist/lib/avatar-studio.js",
   "types": "./dist/types/index.d.ts",
@@ -53,8 +53,8 @@
     "tailwindcss": "^3.4.19",
     "ts-jest": "^29.4.15",
     "typescript": "^5.6.3",
-    "vite": "^5.4.21",
-    "vite-plugin-pwa": "^0.21.2",
+    "vite": "^7.3.8",
+    "vite-plugin-pwa": "^2.0.0",
     "wrangler": "^3.114.17"
   }
 }
