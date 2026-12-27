@@ -24,7 +24,7 @@ export interface Env {
 }
 
 export const ALLOWED_ORIGIN_PATTERNS = [
-  /^https:\/\/(?:[a-zA-Z0-9_\-]+\.)?sunshade\.icu$/,
+  /^https:\/\/(?:[a-zA-Z0-9_-]+\.)?sunshade\.icu$/,
   /^http:\/\/localhost(:\d+)?$/,
   /^http:\/\/127\.0\.0\.1(:\d+)?$/,
 ];
@@ -33,7 +33,7 @@ export const UNPUBLISHED_PATH_REGEX =
   /(?:^|\/)(?:\.|\.\.|draft|unpublished|private|internal|admin|secrets?|credentials?)(?:\/|$)/i;
 
 export const PUBLIC_ASSET_REGEX =
-  /^(?:assets\/)?(?:kenney|avatar|critters|landscapes|frames|backgrounds|renders)\/(?:[a-zA-Z0-9_\-][a-zA-Z0-9_.\- ]*\/)*[a-zA-Z0-9_\-][a-zA-Z0-9_.\- ]*\.(?:png|svg|webp|jpe?g|gif|json|woff2?|mp3|ogg|wav)$/i;
+  /^(?:assets\/)?(?:kenney|avatar|critters|landscapes|frames|backgrounds|renders)\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.\- ]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.\- ]*\.(?:png|svg|webp|jpe?g|gif|json|woff2?|mp3|ogg|wav)$/i;
 
 export function isOriginAllowed(origin: string | null | undefined): boolean {
   if (!origin) return false;
@@ -87,7 +87,7 @@ export async function handleAssetRequest(request: Request, env?: Env): Promise<R
   }
 
   const url = new URL(request.url);
-  let rawPath = url.pathname.replace(/^\/+/, '');
+  const rawPath = url.pathname.replace(/^\/+/, '');
   let key: string;
   try {
     key = decodeURIComponent(rawPath);

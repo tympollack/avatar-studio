@@ -206,7 +206,7 @@ function resampleCanvas(
     } catch (err: unknown) {
       const error = err as Error;
       if (!allowFallback) {
-        throw new Error(`Failed to resample canvas: ${error.message}`);
+        throw new Error(`Failed to resample canvas: ${error.message}`, { cause: err });
       }
       console.warn('[exportBadge] Failed to resample canvas (likely tainted):', error.message);
       return createSanitizedFallbackCanvas(targetSize, targetSize);
@@ -340,7 +340,7 @@ export async function exportAvatarBadges(
     } catch (canvasErr: unknown) {
       const err = canvasErr as Error;
       if (!options.allowFallbackOnTainted) {
-        throw new Error(`Failed to export avatar canvas: ${err.message}`);
+        throw new Error(`Failed to export avatar canvas: ${err.message}`, { cause: canvasErr });
       }
       console.warn(
         '[exportBadge] stage.toCanvas() failed (likely cross-origin canvas tainting), using fallback for download:',
