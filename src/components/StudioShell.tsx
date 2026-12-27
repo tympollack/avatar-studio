@@ -305,7 +305,7 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
             profile = badges.dataUrl512;
           } catch (badgeErr) {
             console.error('[StudioEditor] Badge export failed during save:', badgeErr);
-            throw new Error('Failed to generate avatar badges. Aborting save to prevent data corruption.');
+            throw new Error('Failed to generate avatar badges. Aborting save to prevent data corruption.', { cause: badgeErr });
           }
         }
 
