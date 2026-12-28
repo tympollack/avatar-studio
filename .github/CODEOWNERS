@@ -1,0 +1,5 @@
+# Request maintainer review on dependency manifests and workflow files
+# (replaces the deprecated reviewers option in .github/dependabot.yml)
+/package.json @tympollack
+/package-lock.json @tympollack
+/.github/workflows/ @tympollack
