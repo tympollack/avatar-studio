@@ -14,6 +14,7 @@ import type {
   LandscapeTheme,
   CosmeticItem,
 } from '../types/avatar';
+import type { AchievementCatalogMeta } from '../utils/achievementEntitlements';
 import { clampNormalized } from '../utils/coordinateMath';
 
 // ──────────────────────────────────────────────
@@ -38,6 +39,10 @@ export interface CanvasState {
   dirtyCount: number;
   /** Catalog items indexed by their ID for O(1) lookup. */
   catalogIndex: Record<string, CosmeticItem>;
+  /** Earned `@digitalcanopy/achievements` IDs synced from `hub.user_achievements`. */
+  unlockedAchievementIds: string[];
+  /** Active achievement definitions indexed by `achievement_key` from `hub.achievements`. */
+  achievementCatalog: Record<string, AchievementCatalogMeta>;
 }
 
 export const defaultCanvasState: CanvasState = {
@@ -54,6 +59,8 @@ export const defaultCanvasState: CanvasState = {
   isDirty: false,
   dirtyCount: 0,
   catalogIndex: {},
+  unlockedAchievementIds: [],
+  achievementCatalog: {},
 };
 
 // ──────────────────────────────────────────────
@@ -68,6 +75,8 @@ export type CanvasAction =
   | { type: 'SET_CRITTERS'; critters: CritterConfig[] }
   | { type: 'SET_LANDSCAPE'; config: Partial<LandscapeConfig> }
   | { type: 'SET_CATALOG'; items: CosmeticItem[] }
+  | { type: 'SET_UNLOCKED_ACHIEVEMENTS'; achievementIds: string[] }
+  | { type: 'SET_ACHIEVEMENT_CATALOG'; achievements: AchievementCatalogMeta[] }
   | { type: 'LOAD_SAVED_LOADOUT'; loadout: Partial<CanvasState> }
   | { type: 'RESET_LOADOUT' }
   | { type: 'MARK_CLEAN'; dirtyCount?: number };
@@ -132,6 +141,23 @@ export function canvasReducer(state: CanvasState, action: CanvasAction): CanvasS
       }
       return { ...state, catalogIndex };
     }
+    case 'SET_UNLOCKED_ACHIEVEMENTS':
+      return {
+        ...state,
+        unlockedAchievementIds: Array.from(
+          new Set(action.achievementIds.map((id) => id.trim()).filter(Boolean)),
+        ),
+      };
+    case 'SET_ACHIEVEMENT_CATALOG': {
+      const achievementCatalog: Record<string, AchievementCatalogMeta> = {};
+      for (const entry of action.achievements) {
+        const key = entry.achievement_key.trim();
+        if (key) {
+          achievementCatalog[key] = entry;
+        }
+      }
+      return { ...state, achievementCatalog };
+    }
     case 'LOAD_SAVED_LOADOUT':
       return {
         ...state,
@@ -159,6 +185,8 @@ export function canvasReducer(state: CanvasState, action: CanvasAction): CanvasS
       return {
         ...defaultCanvasState,
         catalogIndex: state.catalogIndex,
+        achievementCatalog: state.achievementCatalog,
+        unlockedAchievementIds: [],
         isDirty: false,
         dirtyCount: 0,
       };

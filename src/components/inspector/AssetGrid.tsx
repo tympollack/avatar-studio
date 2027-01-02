@@ -6,8 +6,10 @@
  * Renders a scrollable grid of thumbnail cards. Each card shows:
  *   - Thumbnail image (or letter placeholder if no assetUrl)
  *   - Item name
- *   - Rarity-colored border ring
+ *   - Rarity / 6-tier metallic/mineral border frame (`copper`, `steel`, `jade`,
+ *     `sapphire`, `ruby`, `obsidian`)
  *   - Active checkmark overlay when selected
+ *   - Calm lock badge + portal-anchored earn-path Tooltip for locked items
  *
  * Selection state: each card's selected state is determined by the
  * `getIsSelected` callback, which the parent computes per-item based on
@@ -23,89 +25,180 @@
 
 import type React from 'react';
 import { clsx } from 'clsx';
-import type { CosmeticItem, CosmeticRarity } from '../../types/avatar';
+import { Lock } from 'lucide-react';
+import type { CosmeticItem } from '../../types/avatar';
+import {
+  resolveCosmeticOutline,
+  type CosmeticEntitlement,
+} from '../../utils/achievementEntitlements';
+import { EarnPathTooltip } from '../ui/EarnPathTooltip';
+import { AssetThumbnail } from './AssetThumbnail';
 
 // ──────────────────────────────────────────────
-// Rarity border palette
+// Calm Earn-Path Tooltip Content
 // ──────────────────────────────────────────────
 
-const RARITY_RING: Record<CosmeticRarity, string> = {
-  standard: 'ring-slate-600',
-  uncommon: 'ring-green-500',
-  rare: 'ring-blue-500',
-  epic: 'ring-purple-500',
-  legendary: 'ring-amber-400',
-};
+export interface EarnPathTooltipContentProps {
+  entitlement: CosmeticEntitlement;
+}
 
-const RARITY_GLOW: Record<CosmeticRarity, string> = {
-  standard: '',
-  uncommon: 'shadow-[0_0_6px_rgba(34,197,94,0.5)]',
-  rare: 'shadow-[0_0_6px_rgba(59,130,246,0.5)]',
-  epic: 'shadow-[0_0_8px_rgba(168,85,247,0.6)]',
-  legendary: 'shadow-[0_0_10px_rgba(251,191,36,0.7)]',
-};
+/**
+ * Calm-language earn-path hint rendered inside the `@digitalcanopy/ui/web`
+ * portal Tooltip for locked achievement cosmetics. Avoids popups, timers,
+ * or urgency framing.
+ */
+export const EarnPathTooltipContent: React.FC<EarnPathTooltipContentProps> = ({
+  entitlement,
+}) => (
+  <div className="max-w-[220px] space-y-1 text-left leading-snug" data-testid="earn-path-tooltip">
+    <div className="flex flex-wrap items-center gap-1.5">
+      {entitlement.appLabel && (
+        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+          {entitlement.appLabel}
+        </span>
+      )}
+      <span
+        className={clsx(
+          'rounded border px-1.5 py-0.5 text-[10px] font-medium',
+          entitlement.outline.badgeClassName,
+        )}
+      >
+        {entitlement.outline.label}
+      </span>
+    </div>
+    {entitlement.milestoneLabel && (
+      <p className="text-[11px] font-semibold text-slate-100">
+        {entitlement.milestoneLabel}
+      </p>
+    )}
+    <p className="text-[11px] font-normal text-slate-300">
+      {entitlement.earnPathHint}
+    </p>
+  </div>
+);
 
 // ──────────────────────────────────────────────
 // Single card
 // ──────────────────────────────────────────────
 
-import { AssetThumbnail } from './AssetThumbnail';
-
 interface AssetCardProps {
   item: CosmeticItem;
   isSelected: boolean;
+  entitlement?: CosmeticEntitlement;
   onSelect: (id: string) => void;
 }
 
-const AssetCard: React.FC<AssetCardProps> = ({ item, isSelected, onSelect }) => (
-  <button
-    type="button"
-    onClick={() => onSelect(item.id)}
-    aria-pressed={isSelected}
-    aria-label={`Select ${item.name}`}
-    className={clsx(
-      'relative flex flex-col items-center gap-1 rounded-lg p-1.5',
-      'bg-slate-800 transition-all duration-150',
-      'ring-2',
-      RARITY_RING[item.rarity],
-      RARITY_GLOW[item.rarity],
-      isSelected
-        ? 'ring-offset-2 ring-offset-slate-900 scale-105'
-        : 'hover:bg-slate-700',
-    )}
-  >
-    {/* Thumbnail Container */}
-    <div className="relative h-14 w-14 overflow-hidden rounded-md bg-slate-900">
-      <AssetThumbnail item={item} />
+const AssetCard: React.FC<AssetCardProps> = ({
+  item,
+  isSelected,
+  entitlement,
+  onSelect,
+}) => {
+  const outline = entitlement?.outline ?? resolveCosmeticOutline(item);
+  const isLocked = Boolean(entitlement?.isLocked);
+  const hasVisibleGlow = !isLocked && (outline.source === 'tier' || outline.rarity !== 'standard');
 
-      {/* Active checkmark — visible and styled above thumbnail and fallbacks */}
-      {isSelected && (
-        <div
-          data-testid="selection-checkmark"
-          className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-indigo-600/70 pointer-events-none"
-        >
-          <svg
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            className="h-6 w-6 text-white drop-shadow"
-            aria-hidden="true"
-          >
-            <path
-              fillRule="evenodd"
-              d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z"
-              clipRule="evenodd"
-            />
-          </svg>
-        </div>
+  const cardStyle: React.CSSProperties = {
+    borderColor: outline.borderColor,
+    boxShadow: hasVisibleGlow ? `0 0 8px ${outline.glowColor}` : undefined,
+  };
+
+  const buttonLabel = isLocked && entitlement
+    ? `${item.name} (${outline.label}, locked). ${entitlement.earnPathHint}`
+    : `Select ${item.name}`;
+
+  const renderButton = (ariaDescribedBy?: string) => (
+    <button
+      type="button"
+      onClick={() => {
+        if (!isLocked) {
+          onSelect(item.id);
+        }
+      }}
+      aria-pressed={isLocked ? undefined : isSelected}
+      aria-disabled={isLocked || undefined}
+      aria-describedby={ariaDescribedBy}
+      aria-label={buttonLabel}
+      data-tier-outline={outline.tier ?? outline.rarity}
+      data-locked={isLocked ? 'true' : 'false'}
+      style={cardStyle}
+      className={clsx(
+        'relative flex w-full flex-col items-center gap-1 rounded-lg border-2 p-1.5',
+        'bg-slate-800 transition-all duration-150',
+        isLocked
+          ? 'cursor-help opacity-85 hover:bg-slate-800/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70'
+          : isSelected
+            ? 'ring-2 ring-indigo-400 ring-offset-2 ring-offset-slate-900 scale-105'
+            : 'hover:bg-slate-700',
       )}
-    </div>
+    >
+      {/* Thumbnail Container */}
+      <div className="relative h-14 w-14 overflow-hidden rounded-md bg-slate-900">
+        <AssetThumbnail
+          item={item}
+          className={isLocked ? 'grayscale-[45%] opacity-70' : undefined}
+        />
 
-    {/* Label */}
-    <span className="max-w-full truncate text-center text-[10px] leading-tight text-slate-300">
-      {item.name}
-    </span>
-  </button>
-);
+        {/* Locked rarity/tier scrim and calm corner lock badge */}
+        {isLocked && (
+          <div
+            data-testid="locked-rarity-badge"
+            aria-hidden="true"
+            className="absolute inset-0 z-10 flex items-start justify-end rounded-md bg-slate-950/45 p-1 pointer-events-none"
+          >
+            <span
+              className={clsx(
+                'flex h-5 w-5 items-center justify-center rounded-full border shadow-sm',
+                outline.badgeClassName,
+              )}
+            >
+              <Lock className="h-3 w-3" />
+            </span>
+          </div>
+        )}
+
+        {/* Active checkmark — visible and styled above thumbnail and fallbacks */}
+        {!isLocked && isSelected && (
+          <div
+            data-testid="selection-checkmark"
+            className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-indigo-600/70 pointer-events-none"
+          >
+            <svg
+              viewBox="0 0 20 20"
+              fill="currentColor"
+              className="h-6 w-6 text-white drop-shadow"
+              aria-hidden="true"
+            >
+              <path
+                fillRule="evenodd"
+                d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z"
+                clipRule="evenodd"
+              />
+            </svg>
+          </div>
+        )}
+      </div>
+
+      {/* Label */}
+      <span className="max-w-full truncate text-center text-[10px] leading-tight text-slate-300">
+        {item.name}
+      </span>
+    </button>
+  );
+
+  if (isLocked && entitlement) {
+    return (
+      <EarnPathTooltip
+        content={<EarnPathTooltipContent entitlement={entitlement} />}
+        testID={`unlock-tooltip-${item.id}`}
+      >
+        {(triggerProps) => renderButton(triggerProps['aria-describedby'])}
+      </EarnPathTooltip>
+    );
+  }
+
+  return renderButton();
+};
 
 // ──────────────────────────────────────────────
 // Grid
@@ -120,10 +213,17 @@ interface AssetGridProps {
    * can independently track selection per layer type.
    */
   getIsSelected: (item: CosmeticItem) => boolean;
+  /** Optional resolved achievement entitlements keyed by `item.id`. */
+  entitlements?: Readonly<Record<string, CosmeticEntitlement>>;
   onSelect: (id: string) => void;
 }
 
-export const AssetGrid: React.FC<AssetGridProps> = ({ items, getIsSelected, onSelect }) => {
+export const AssetGrid: React.FC<AssetGridProps> = ({
+  items,
+  getIsSelected,
+  entitlements,
+  onSelect,
+}) => {
   if (items.length === 0) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 py-12 text-slate-500">
@@ -154,12 +254,14 @@ export const AssetGrid: React.FC<AssetGridProps> = ({ items, getIsSelected, onSe
       aria-label="Asset selector"
     >
       {items.map((item) => {
-        const isSelected = getIsSelected(item);
+        const entitlement = entitlements?.[item.id];
+        const isSelected = !entitlement?.isLocked && getIsSelected(item);
         return (
           <div key={item.id} role="option" aria-selected={isSelected}>
             <AssetCard
               item={item}
               isSelected={isSelected}
+              entitlement={entitlement}
               onSelect={onSelect}
             />
           </div>

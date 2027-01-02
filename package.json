@@ -27,8 +27,9 @@
     "deploy:production": "wrangler pages deploy dist --project-name=avatar-studio --branch=main"
   },
   "dependencies": {
+    "@digitalcanopy/achievements": "^0.3.0",
     "@digitalcanopy/assets": "^1.1.0",
-    "@digitalcanopy/ui": "^0.7.1",
+    "@digitalcanopy/ui": "^0.7.2",
     "@jsquash/webp": "^1.5.0",
     "@resvg/resvg-wasm": "^2.6.2",
     "@supabase/supabase-js": "^2.121.0",

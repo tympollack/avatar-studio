@@ -28,6 +28,7 @@ import { AvatarCanvasStage } from './canvas/AvatarCanvasStage';
 import { InspectorDrawer } from './inspector/InspectorDrawer';
 import type { CosmeticItem, UserCosmeticLoadout, RenderUrls } from '../types/avatar';
 import { normalizeLayerType } from '../types/avatar';
+import type { AchievementCatalogMeta } from '../utils/achievementEntitlements';
 import {
   exportAvatarBadges,
   downloadBadgeBlob,
@@ -164,6 +165,80 @@ const CatalogLoader: React.FC<CatalogLoaderProps> = ({ userId, onWarning }) => {
     }
 
     void fetchCatalog();
+    return () => {
+      cancelled = true;
+    };
+  }, [dispatch, userId]);
+
+  return null;
+};
+
+// ──────────────────────────────────────────────
+// Achievement loader (inner — needs CanvasProvider in tree)
+// ──────────────────────────────────────────────
+
+interface AchievementLoaderProps {
+  userId?: string;
+}
+
+/**
+ * Syncs earned milestones from `hub.user_achievements` and active definitions
+ * from `hub.achievements`. Guest mode and empty results resolve strictly to an
+ * empty unlock list (zero fake unlocks).
+ */
+const AchievementLoader: React.FC<AchievementLoaderProps> = ({ userId }) => {
+  const { dispatch } = useCanvasStore();
+
+  useEffect(() => {
+    if (!userId) {
+      dispatch({ type: 'SET_UNLOCKED_ACHIEVEMENTS', achievementIds: [] });
+      return;
+    }
+
+    // Clear previous user's unlocks immediately when switching accounts
+    dispatch({ type: 'SET_UNLOCKED_ACHIEVEMENTS', achievementIds: [] });
+
+    let cancelled = false;
+
+    async function fetchAchievements() {
+      const [userResult, catalogResult] = await Promise.all([
+        supabase
+          .schema('hub')
+          .from('user_achievements')
+          .select('achievement_key')
+          .eq('user_id', userId),
+        supabase
+          .schema('hub')
+          .from('achievements')
+          .select('achievement_key, app_id, name, description, points, metadata')
+          .eq('is_active', true),
+      ]);
+
+      if (cancelled) return;
+
+      if (userResult.error) {
+        console.warn('[AchievementLoader] Failed to fetch user achievements:', userResult.error.message);
+        dispatch({ type: 'SET_UNLOCKED_ACHIEVEMENTS', achievementIds: [] });
+      } else {
+        const rows = (userResult.data as { achievement_key: string }[] | null) ?? [];
+        dispatch({
+          type: 'SET_UNLOCKED_ACHIEVEMENTS',
+          achievementIds: rows.map((row) => row.achievement_key),
+        });
+      }
+
+      if (catalogResult.error) {
+        console.warn('[AchievementLoader] Failed to fetch achievement catalog:', catalogResult.error.message);
+      } else {
+        const rows = (catalogResult.data as AchievementCatalogMeta[] | null) ?? [];
+        dispatch({
+          type: 'SET_ACHIEVEMENT_CATALOG',
+          achievements: rows,
+        });
+      }
+    }
+
+    void fetchAchievements();
     return () => {
       cancelled = true;
     };
@@ -429,6 +504,7 @@ const StudioEditor: React.FC<StudioEditorProps> = ({ session }) => {
   return (
     <>
       <CatalogLoader userId={session?.user?.id} onWarning={setCdnWarning} />
+      <AchievementLoader userId={session?.user?.id} />
       {cdnWarning && (
         <ToastWarning message={cdnWarning} onDismiss={() => setCdnWarning(null)} />
       )}

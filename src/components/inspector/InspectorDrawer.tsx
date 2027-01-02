@@ -19,8 +19,15 @@
  */
 
 import type React from 'react';
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { clsx } from 'clsx';
+import {
+  registerModal,
+  unregisterModal,
+  isTopmostModal,
+  hasActiveFloatingOverlay,
+} from '@digitalcanopy/ui/modal-manager';
 import { shouldDismissDrawerSwipe } from '../../utils/gestureCalibration';
 import { useCanvasStore } from '../../store/canvasStore';
 import { INSPECTOR_TABS, useInspectorTabs } from './useInspectorTabs';
@@ -29,6 +36,7 @@ import { AssetGrid } from './AssetGrid';
 import { TintPicker } from './TintPicker';
 import type { CosmeticItem, CosmeticLayerType, CritterPerchLocation } from '../../types/avatar';
 import type { AvatarConfigSlotKey } from '../../utils/assetManifest';
+import { resolveCatalogEntitlements } from '../../utils/achievementEntitlements';
 
 // ──────────────────────────────────────────────
 // Tab → layer type mapping
@@ -240,7 +248,60 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const { activeTab, setActiveTab } = useInspectorTabs();
   const [avatarSubcategory, setAvatarSubcategory] = useState<AvatarSubcategory>('All');
   const [isSaving, setIsSaving] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(max-width: 767px)').matches;
+  });
   const handleTouchStartRef = useRef<{ y: number; time: number } | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const onMobileCloseRef = useRef(onMobileClose);
+  const modalId = useId();
+
+  useEffect(() => {
+    onMobileCloseRef.current = onMobileClose;
+  }, [onMobileClose]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = (event: MediaQueryListEvent) => {
+      setIsMobileViewport(event.matches);
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // Lock background scroll & handle topmost Escape dismissal when mobile sheet is open
+  useEffect(() => {
+    if (!isMobileViewport || !mobileOpen) return;
+
+    const previousFocusedElement =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    registerModal({
+      id: modalId,
+      onClose: () => onMobileCloseRef.current?.(),
+      dialogRef: drawerRef,
+      previousFocusedElement,
+    });
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (hasActiveFloatingOverlay()) return;
+      if (!isTopmostModal(modalId)) return;
+      onMobileCloseRef.current?.();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      unregisterModal(modalId);
+    };
+  }, [isMobileViewport, mobileOpen, modalId]);
 
   const handleDrawerHandleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length !== 1) return;
@@ -266,17 +327,37 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     [onMobileClose]
   );
 
-  // ── Catalog filtering ─────────────────────
+  // ── Catalog filtering & entitlements ──────
   const layerTypes = TAB_LAYER_TYPES[activeTab];
   const activeSubcategoryLayers =
     activeTab === 'Avatar' ? SUBCATEGORY_LAYER_MAP[avatarSubcategory] : layerTypes;
 
-  const filteredItems: CosmeticItem[] = Object.values(state.catalogIndex).filter(
-    (item) => activeSubcategoryLayers.includes(item.layerType),
+  const filteredItems: CosmeticItem[] = useMemo(
+    () =>
+      Object.values(state.catalogIndex).filter((item) =>
+        activeSubcategoryLayers.includes(item.layerType),
+      ),
+    [state.catalogIndex, activeSubcategoryLayers],
+  );
+
+  const entitlements = useMemo(
+    () =>
+      resolveCatalogEntitlements(filteredItems, state.unlockedAchievementIds, {
+        achievementCatalog: state.achievementCatalog,
+      }),
+    [filteredItems, state.unlockedAchievementIds, state.achievementCatalog],
+  );
+
+  const lockedCount = useMemo(
+    () => filteredItems.filter((item) => entitlements[item.id]?.isLocked).length,
+    [filteredItems, entitlements],
   );
 
   // ── Selection handler ─────────────────────
   const handleSelect = useCallback((id: string) => {
+    if (entitlements[id]?.isLocked) {
+      return;
+    }
     switch (activeTab) {
       case 'Frame':
         dispatch({ type: 'SET_FRAME', frameId: id });
@@ -334,7 +415,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         dispatch({ type: 'SET_LANDSCAPE', config: { landscapeId: id } });
         break;
     }
-  }, [activeTab, state.catalogIndex, state.critters, dispatch]);
+  }, [activeTab, state.catalogIndex, state.critters, entitlements, dispatch]);
 
   // ── Tint handler ──────────────────────────
   const handleTintChange = useCallback((hex: string | undefined) => {
@@ -413,10 +494,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     }
   }, [onSave, state.dirtyCount, dispatch]);
 
-  return (
+  const drawerContent = (
     <>
       {/* Mobile backdrop */}
-      {mobileOpen && (
+      {isMobileViewport && mobileOpen && (
         <div
           className="fixed inset-0 z-30 bg-black/40 md:hidden"
           onClick={onMobileClose}
@@ -426,6 +507,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
       {/* Panel */}
       <aside
+        ref={drawerRef}
         aria-label="Customization inspector"
         className={clsx(
           'flex flex-col bg-slate-900',
@@ -448,7 +530,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         <TabStrip activeTab={activeTab} isDirty={state.isDirty} onSelect={setActiveTab} />
 
         <div
-          className="flex-1 overflow-y-auto py-3"
+          className="flex-1 overflow-y-auto overscroll-contain scrollbar-thin py-3"
           role="tabpanel"
           aria-label={`${activeTab} assets`}
         >
@@ -472,9 +554,18 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             </div>
           )}
 
+          {lockedCount > 0 && (
+            <p className="px-3 pb-2 text-[11px] text-slate-400">
+              {lockedCount === 1
+                ? '1 item unlocks through a SunShade milestone. Hover or focus for details.'
+                : `${lockedCount} items unlock through SunShade milestones. Hover or focus for details.`}
+            </p>
+          )}
+
           <AssetGrid
             items={filteredItems}
             getIsSelected={getIsSelected}
+            entitlements={entitlements}
             onSelect={handleSelect}
           />
 
@@ -537,4 +628,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       </aside>
     </>
   );
+
+  // Portal mobile drawer sheet outside ancestor transform/backdrop-filter/overflow layers
+  if (isMobileViewport && typeof document !== 'undefined') {
+    return createPortal(drawerContent, document.body);
+  }
+
+  return drawerContent;
 };

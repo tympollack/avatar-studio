@@ -1,7 +1,13 @@
 import type { Config } from 'tailwindcss';
 
 const config: Config = {
-  content: ['./index.html', './src/**/*.{ts,tsx}'],
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- preset ships CJS-only by design
+  presets: [require('@digitalcanopy/ui/tailwind.preset')],
+  content: [
+    './index.html',
+    './src/**/*.{ts,tsx}',
+    './node_modules/@digitalcanopy/ui/src/**/*.{ts,tsx}',
+  ],
   theme: {
     extend: {
       colors: {
