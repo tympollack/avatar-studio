@@ -19,7 +19,7 @@
  */
 
 import type React from 'react';
-import { useState, useCallback, useRef, useEffect, useId } from 'react';
+import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { clsx } from 'clsx';
 import {
@@ -36,6 +36,7 @@ import { AssetGrid } from './AssetGrid';
 import { TintPicker } from './TintPicker';
 import type { CosmeticItem, CosmeticLayerType, CritterPerchLocation } from '../../types/avatar';
 import type { AvatarConfigSlotKey } from '../../utils/assetManifest';
+import { resolveCatalogEntitlements } from '../../utils/achievementEntitlements';
 
 // ──────────────────────────────────────────────
 // Tab → layer type mapping
@@ -326,17 +327,37 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     [onMobileClose]
   );
 
-  // ── Catalog filtering ─────────────────────
+  // ── Catalog filtering & entitlements ──────
   const layerTypes = TAB_LAYER_TYPES[activeTab];
   const activeSubcategoryLayers =
     activeTab === 'Avatar' ? SUBCATEGORY_LAYER_MAP[avatarSubcategory] : layerTypes;
 
-  const filteredItems: CosmeticItem[] = Object.values(state.catalogIndex).filter(
-    (item) => activeSubcategoryLayers.includes(item.layerType),
+  const filteredItems: CosmeticItem[] = useMemo(
+    () =>
+      Object.values(state.catalogIndex).filter((item) =>
+        activeSubcategoryLayers.includes(item.layerType),
+      ),
+    [state.catalogIndex, activeSubcategoryLayers],
+  );
+
+  const entitlements = useMemo(
+    () =>
+      resolveCatalogEntitlements(filteredItems, state.unlockedAchievementIds, {
+        achievementCatalog: state.achievementCatalog,
+      }),
+    [filteredItems, state.unlockedAchievementIds, state.achievementCatalog],
+  );
+
+  const lockedCount = useMemo(
+    () => filteredItems.filter((item) => entitlements[item.id]?.isLocked).length,
+    [filteredItems, entitlements],
   );
 
   // ── Selection handler ─────────────────────
   const handleSelect = useCallback((id: string) => {
+    if (entitlements[id]?.isLocked) {
+      return;
+    }
     switch (activeTab) {
       case 'Frame':
         dispatch({ type: 'SET_FRAME', frameId: id });
@@ -394,7 +415,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         dispatch({ type: 'SET_LANDSCAPE', config: { landscapeId: id } });
         break;
     }
-  }, [activeTab, state.catalogIndex, state.critters, dispatch]);
+  }, [activeTab, state.catalogIndex, state.critters, entitlements, dispatch]);
 
   // ── Tint handler ──────────────────────────
   const handleTintChange = useCallback((hex: string | undefined) => {
@@ -533,9 +554,18 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             </div>
           )}
 
+          {lockedCount > 0 && (
+            <p className="px-3 pb-2 text-[11px] text-slate-400">
+              {lockedCount === 1
+                ? '1 item unlocks through a SunShade milestone. Hover or focus for details.'
+                : `${lockedCount} items unlock through SunShade milestones. Hover or focus for details.`}
+            </p>
+          )}
+
           <AssetGrid
             items={filteredItems}
             getIsSelected={getIsSelected}
+            entitlements={entitlements}
             onSelect={handleSelect}
           />
 
